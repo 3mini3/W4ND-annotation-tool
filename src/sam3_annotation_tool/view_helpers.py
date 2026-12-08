@@ -1,9 +1,165 @@
+import cv2
 import gradio as gr
 import numpy as np
 import colorsys
 from PIL import Image, ImageDraw, ImageFont
 
-def draw_boxes_on_image(image, boxes, labels, pending_point=None, crop_box=None):
+from .utils import mask_bbox
+
+POINT_EFFECTS = {"Include Point": 1, "Exclude Point": 0}
+
+def load_font(size):
+    for name in ("arial.ttf", "DejaVuSans-Bold.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+def object_color(idx):
+    """Distinct color per index, using the Golden Ratio."""
+    hue = (idx * 0.618033988749895) % 1
+    return tuple(int(c * 255) for c in colorsys.hsv_to_rgb(hue, 1.0, 1.0))
+
+# Editor colors: neighboring masks never share one (five-color theorem)
+FIVE_COLORS = [(255, 220, 0), (0, 210, 255), (255, 0, 200), (40, 255, 90), (80, 110, 255)]
+
+def mask_neighbors(masks, gap=3):
+    """Pairs of masks that overlap or come within `gap` px of each other, as a set per mask."""
+    n = len(masks)
+    adj = [set() for _ in range(n)]
+    boxes = [mask_bbox(m) if m is not None else None for m in masks]
+    if not n: return adj
+    h, w = masks[0].shape[:2]
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * gap + 1, 2 * gap + 1))
+    for i in range(n):
+        if boxes[i] is None: continue
+        y0, y1, x0, x1 = boxes[i]
+        y0, x0, y1, x1 = max(0, y0 - gap), max(0, x0 - gap), min(h, y1 + gap), min(w, x1 + gap)
+        grown = cv2.dilate(masks[i][y0:y1, x0:x1].astype(np.uint8), kernel).astype(bool)
+        for j in range(i + 1, n):
+            if boxes[j] is None: continue
+            b0, b1, a0, a1 = boxes[j]
+            oy0, oy1, ox0, ox1 = max(y0, b0), min(y1, b1), max(x0, a0), min(x1, a1)
+            if oy0 >= oy1 or ox0 >= ox1: continue
+            if np.any(grown[oy0 - y0:oy1 - y0, ox0 - x0:ox1 - x0] & masks[j][oy0:oy1, ox0:ox1].astype(bool)):
+                adj[i].add(j)
+                adj[j].add(i)
+    return adj
+
+def five_coloring(masks, gap=3, colors=5):
+    """A color index (0..colors-1) per mask, different for neighboring masks (DSatur).
+    Planar layouts always fit in five; otherwise the least clashing color is used."""
+    adj = mask_neighbors(masks, gap)
+    out = [-1] * len(masks)
+    for _ in range(len(masks)):
+        # Next: the uncolored mask with the most distinct neighbor colors, then the most neighbors
+        i = max((k for k in range(len(masks)) if out[k] < 0),
+                key=lambda k: (len({out[j] for j in adj[k] if out[j] >= 0}), len(adj[k]), -k))
+        used = [sum(out[j] == col for j in adj[i]) for col in range(colors)]
+        out[i] = used.index(min(used))
+    return out
+
+def stack_masks(masks, shape, on_top=None):
+    """Return a map of which mask is visible at each pixel (-1 = none).
+
+    Smaller masks go on top so a mask covering others can't hide them.
+    Masks whose index is in `on_top` are above all others.
+    """
+    owner = np.full(shape, -1, dtype=np.int32)
+    boxes = [mask_bbox(m) if m is not None else None for m in masks]
+    areas = [int(np.count_nonzero(m[b[0]:b[1], b[2]:b[3]])) if b else 0 for m, b in zip(masks, boxes)]
+    order = sorted(range(len(masks)), key=lambda i: (on_top is not None and i in on_top, -areas[i]))
+    for i in order:
+        if not areas[i]: continue
+        y0, y1, x0, x1 = boxes[i]
+        # Only inside the mask's box: much faster than indexing the whole image
+        owner[y0:y1, x0:x1][masks[i][y0:y1, x0:x1].astype(bool)] = i
+    return owner
+
+def inner_point(region, offset=(0, 0)):
+    """Point of the region that is farthest from its edges, or None if it's empty.
+    `offset` (x, y) is added, for a region cut out of a bigger image."""
+    box = mask_bbox(region)
+    if box is None: return None
+    y0, y1, x0, x1 = box
+    crop = region[y0:y1, x0:x1].astype(np.uint8)
+    distance = cv2.distanceTransform(np.pad(crop, 1), cv2.DIST_L2, 3)[1:-1, 1:-1]
+    y, x = np.unravel_index(distance.argmax(), distance.shape)
+    return int(x + x0 + offset[0]), int(y + y0 + offset[1])
+
+def draw_masks(image, masks, colors, alphas, labels, text_colors, font, on_top=None, label_boxes=None, owner=None):
+    """Draw masks, then a label on the visible part of each one.
+
+    If `label_boxes` is a list, the label boxes are appended to it as [x0, y0, x1, y1, mask index].
+    `owner`: the result of stack_masks for these masks, if the caller has it already.
+    """
+    base = np.array(image.convert("RGB"))
+    if owner is None:
+        owner = stack_masks(masks, base.shape[:2], on_top)
+
+    # Blend each mask inside its box only, where it is the one shown
+    boxes = [mask_bbox(m) if m is not None else None for m in masks]
+    for i, box in enumerate(boxes):
+        if box is None or not alphas[i]: continue
+        y0, y1, x0, x1 = box
+        crop = base[y0:y1, x0:x1]
+        solid = np.empty_like(crop)
+        solid[:] = colors[i]
+        blended = cv2.addWeighted(crop, 1 - alphas[i], solid, alphas[i], 0)
+        np.copyto(crop, blended, where=(owner[y0:y1, x0:x1] == i)[..., None])
+    out_img = Image.fromarray(base)
+
+    draw = ImageDraw.Draw(out_img)
+    for i, mask in enumerate(masks):
+        if boxes[i] is None: continue
+        y0, y1, x0, x1 = boxes[i]
+        # A mask that is completely covered is labeled where it would be
+        point = (inner_point(owner[y0:y1, x0:x1] == i, (x0, y0))
+                 or inner_point(mask[y0:y1, x0:x1], (x0, y0)))
+        if point is None: continue
+        bbox = draw.textbbox(point, labels[i], font=font, anchor="mm")
+        box = [bbox[0]-4, bbox[1]-4, bbox[2]+4, bbox[3]+4]
+        draw.rectangle(box, fill=(0, 0, 0), outline=colors[i], width=2)
+        if label_boxes is not None:
+            label_boxes.append([*(int(v) for v in box), i])
+        draw.text(point, labels[i], font=font, fill=text_colors[i], anchor="mm")
+    return out_img
+
+def draw_all_objects(image, objects, selected_ids=None, opacity=0.5, points=None, label_boxes=None, owner=None):
+    """Draw every object with its number, and the given points as (point, label, number).
+    `label_boxes`, `owner`: see draw_masks.
+
+    Selected objects (all if `selected_ids` is None) are colored and drawn on top,
+    the others are dimmed.
+    """
+    selected = [selected_ids is None or obj.object_id in selected_ids for obj in objects]
+    w = image.size[0]
+    palette = five_coloring([obj.binary_mask for obj in objects], gap=max(3, w // 300))
+    out_img = draw_masks(
+        image,
+        [obj.binary_mask for obj in objects],
+        [FIVE_COLORS[k] if sel else (128, 128, 128) for k, sel in zip(palette, selected)],
+        [opacity if sel else 0.15 for sel in selected],
+        [str(obj.number) for obj in objects],
+        [(255, 255, 255) if sel else (150, 150, 150) for sel in selected],
+        load_font(max(11, w // 140)), # Small numbers: they cover less of the masks
+        on_top={i for i, sel in enumerate(selected) if sel},
+        label_boxes=label_boxes,
+        owner=owner
+    )
+
+    draw = ImageDraw.Draw(out_img)
+    r = max(5, w // 300)
+    font = load_font(max(11, w // 140))
+    for (x, y), label, number in points or []:
+        color = "#00FF00" if label == 1 else "#FF0000"
+        draw.ellipse((x-r, y-r, x+r, y+r), fill=color, outline="white")
+        draw.text((x + r + 1, y - r - 1), str(number), fill="white", font=font, anchor="lb",
+                  stroke_width=2, stroke_fill="black")
+    return out_img
+
+def draw_boxes_on_image(image, boxes, labels, pending_point=None, crop_box=None, points=None):
     """Helper to draw boxes and pending point on image."""
     if image is None: return None
     out_img = image.copy()
@@ -22,6 +178,17 @@ def draw_boxes_on_image(image, boxes, labels, pending_point=None, crop_box=None)
         # Add label
         draw.text((crop_box[0], crop_box[1]-15), "CROP", fill="blue")
         
+    # Draw point prompts: [x, y, label, class_name]
+    if points:
+        r = max(6, w // 200)
+        font = load_font(max(16, w // 80))
+        for x, y, label, class_name in points:
+            color = "#00FF00" if label == 1 else "#FF0000"
+            draw.ellipse((x-r, y-r, x+r, y+r), fill=color, outline="white", width=2)
+            if class_name and label == 1:
+                draw.text((x+r+2, y), class_name, fill="white", font=font, anchor="lm",
+                          stroke_width=2, stroke_fill="black")
+
     # Draw pending point if exists
     if pending_point:
         x, y = pending_point
@@ -67,73 +234,30 @@ def draw_candidates(image: Image.Image, candidates: list, selected_indices: set 
             # Fallback
             selected_indices = None
             
-    # Work on RGBA for transparency
-    canvas = image.convert("RGBA")
-    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    
-    # Load font
-    try:
-        font = ImageFont.truetype("arial.ttf", 24)
-    except:
-        try:
-            font = ImageFont.truetype("DejaVuSans-Bold.ttf", 24)
-        except:
-            font = ImageFont.load_default()
-
-    for idx, obj in enumerate(candidates):
-        if obj.binary_mask is None: continue
-        
-        # Determine style based on selection
-        is_selected = (selected_indices is not None) and (idx in selected_indices)
-        # If nothing is selected (None), all are "active". 
+    colors, alphas, text_colors = [], [], []
+    for idx in range(len(candidates)):
+        # If nothing is selected (None), all are "active".
         # If something is selected, only selected ones are active/highlighted.
-        is_active = (selected_indices is None) or is_selected
-        
-        if is_active:
-            # Generate unique color for this index using Golden Ratio for distinctness
-            hue = (idx * 0.618033988749895) % 1
-            r, g, b = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
-            base_rgb = (int(r*255), int(g*255), int(b*255))
-            
-            if selected_indices is None:
-                 # Default candidate view - use unique colors
-                 fill_color = (*base_rgb, 100) 
-            else:
-                 # Selected view - use unique colors (more opaque)
-                 fill_color = (*base_rgb, 160) 
-                 
-            text_color = (255, 255, 255, 255)
+        if selected_indices is None or idx in selected_indices:
+            colors.append(object_color(idx))
+            alphas.append(100 / 255 if selected_indices is None else 160 / 255)
+            text_colors.append((255, 255, 255))
         else:
             # Dimmed Color (Grayed out)
-            fill_color = (128, 128, 128, 30)
-            text_color = (200, 200, 200, 100)
+            colors.append((128, 128, 128))
+            alphas.append(30 / 255)
+            text_colors.append((150, 150, 150))
 
-        # 1. Draw Mask
-        # Create a mask image for this object
-        mask_uint8 = (obj.binary_mask * 255).astype(np.uint8)
-        mask_layer = Image.fromarray(mask_uint8, mode='L')
-        
-        # Colorize mask
-        colored_mask = Image.new("RGBA", canvas.size, fill_color)
-        overlay.paste(colored_mask, (0, 0), mask_layer)
-        
-        # 2. Draw ID at Centroid
-        y_indices, x_indices = np.where(obj.binary_mask)
-        if len(y_indices) > 0:
-            cy = int(np.mean(y_indices))
-            cx = int(np.mean(x_indices))
-            
-            label = str(idx + 1)
-            
-            # Draw text background for readability
-            bbox = draw.textbbox((cx, cy), label, font=font, anchor="mm")
-            # Add padding
-            draw.rectangle([bbox[0]-4, bbox[1]-4, bbox[2]+4, bbox[3]+4], fill=(0, 0, 0, 160))
-            draw.text((cx, cy), label, font=font, fill=text_color, anchor="mm")
+    return draw_masks(
+        image,
+        [obj.binary_mask for obj in candidates],
+        colors, alphas,
+        [str(idx + 1) for idx in range(len(candidates))],
+        text_colors,
+        load_font(24),
+        on_top=selected_indices
+    )
 
-    # Composite
-    return Image.alpha_composite(canvas, overlay).convert("RGB")
 def parse_dataframe(df_data):
     """Parse dataframe back to boxes and labels."""
     boxes = []
@@ -196,25 +320,25 @@ def parse_crop_dataframe(df_data):
             
     return None
 
-def on_dataframe_change(df_data, clean_img, crop_box):
+def on_dataframe_change(df_data, clean_img, crop_box, points=None):
     """Handle changes in the dataframe (edits)."""
     if clean_img is None: return gr.update(), [], []
     
     boxes, labels = parse_dataframe(df_data)
-    vis_img = draw_boxes_on_image(clean_img, boxes, labels, None, crop_box)
+    vis_img = draw_boxes_on_image(clean_img, boxes, labels, None, crop_box, points)
     
     return vis_img, boxes, labels
 
-def on_crop_dataframe_change(df_data, clean_img, boxes, labels):
+def on_crop_dataframe_change(df_data, clean_img, boxes, labels, points=None):
     """Handle changes in the crop dataframe."""
     if clean_img is None: return gr.update(), None
     
     crop_box = parse_crop_dataframe(df_data)
-    vis_img = draw_boxes_on_image(clean_img, boxes, labels, None, crop_box)
+    vis_img = draw_boxes_on_image(clean_img, boxes, labels, None, crop_box, points)
     
     return vis_img, crop_box
 
-def delete_checked_boxes(df_data, clean_img, crop_box):
+def delete_checked_boxes(df_data, clean_img, crop_box, points=None):
     """Delete boxes that are checked."""
     if clean_img is None: return [], [], gr.update(), gr.update()
     
@@ -241,7 +365,7 @@ def delete_checked_boxes(df_data, clean_img, crop_box):
                 except:
                     pass
 
-    vis_img = draw_boxes_on_image(clean_img, new_boxes, new_labels, None, crop_box)
+    vis_img = draw_boxes_on_image(clean_img, new_boxes, new_labels, None, crop_box, points)
     new_df = format_box_list(new_boxes, new_labels)
     
     return new_boxes, new_labels, new_df, vis_img
@@ -272,65 +396,74 @@ def on_upload(files):
     
     return first_image, [], [], None # clean_img, boxes, labels, pending_pt
 
-def on_input_image_select(evt: gr.SelectData, pending_pt, boxes, labels, click_effect, clean_img, crop_box):
-    """Handle click on input image to define boxes or crop."""
-    if clean_img is None: return gr.update(), pending_pt, boxes, labels, gr.update(), crop_box, gr.update()
-    
+def on_input_image_select(evt: gr.SelectData, pending_pt, boxes, labels, click_effect, clean_img, crop_box, points, point_label):
+    """Handle click on input image to define points, boxes or crop."""
+    if clean_img is None: return gr.update(), pending_pt, boxes, labels, gr.update(), crop_box, gr.update(), points
+
     x, y = evt.index
-    
+
+    if click_effect in POINT_EFFECTS:
+        # A point needs a single click
+        new_points = points + [[int(x), int(y), POINT_EFFECTS[click_effect], (point_label or "").strip()]]
+        vis_img = draw_boxes_on_image(clean_img, boxes, labels, None, crop_box, new_points)
+        return vis_img, None, boxes, labels, gr.update(), crop_box, gr.update(), new_points
+
     if pending_pt is None:
         # First point
         new_pending = (x, y)
         # Draw point
-        vis_img = draw_boxes_on_image(clean_img, boxes, labels, new_pending, crop_box)
-        return vis_img, new_pending, boxes, labels, gr.update(), crop_box, gr.update()
+        vis_img = draw_boxes_on_image(clean_img, boxes, labels, new_pending, crop_box, points)
+        return vis_img, new_pending, boxes, labels, gr.update(), crop_box, gr.update(), points
     else:
         # Second point - Finalize box or crop
         x1, y1 = pending_pt
         x2, y2 = x, y
-        
+
         # Create box [x_min, y_min, x_max, y_max]
         bbox = [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)]
-        
+
         if click_effect == "Crop Initial Image":
             # Update crop box (overwrite)
             new_crop_box = bbox
-            vis_img = draw_boxes_on_image(clean_img, boxes, labels, None, new_crop_box)
+            vis_img = draw_boxes_on_image(clean_img, boxes, labels, None, new_crop_box, points)
             new_crop_df = format_crop_box(new_crop_box)
-            return vis_img, None, boxes, labels, gr.update(), new_crop_box, new_crop_df
+            return vis_img, None, boxes, labels, gr.update(), new_crop_box, new_crop_df, points
         else:
             # Add to list (Include/Exclude)
             lbl = 1 if click_effect == "Include Area" else 0
             new_boxes = boxes + [bbox]
             new_labels = labels + [lbl]
-            
+
             # Draw all
-            vis_img = draw_boxes_on_image(clean_img, new_boxes, new_labels, None, crop_box)
-            
+            vis_img = draw_boxes_on_image(clean_img, new_boxes, new_labels, None, crop_box, points)
+
             # Update dataframe
             new_df = format_box_list(new_boxes, new_labels)
-            
-            return vis_img, None, new_boxes, new_labels, new_df, crop_box, gr.update()
 
-def undo_last_click(pending_pt, boxes, labels, clean_img, crop_box):
-    """Undo the last click or remove the last box."""
-    if clean_img is None: return gr.update(), None, boxes, labels, gr.update(), crop_box, gr.update()
-    
+            return vis_img, None, new_boxes, new_labels, new_df, crop_box, gr.update(), points
+
+def undo_last_click(pending_pt, boxes, labels, clean_img, crop_box, points, click_effect):
+    """Undo the last click: the pending box corner, or the last point or box."""
+    if clean_img is None: return gr.update(), None, boxes, labels, gr.update(), crop_box, gr.update(), points
+
     # Case 1: Pending point exists (user clicked once) -> Clear it
     if pending_pt is not None:
-        # Redraw only boxes
-        vis_img = draw_boxes_on_image(clean_img, boxes, labels, None, crop_box)
-        return vis_img, None, boxes, labels, gr.update(), crop_box, gr.update()
-    
-    # Case 2: No pending point, but boxes exist -> Remove last box
-    # Note: We don't undo crop box here easily unless we track history. 
-    # For now, let's assume undo only affects boxes stack.
+        vis_img = draw_boxes_on_image(clean_img, boxes, labels, None, crop_box, points)
+        return vis_img, None, boxes, labels, gr.update(), crop_box, gr.update(), points
+
+    # Case 2: Remove the last point, if that's the kind of click being made (or the only one)
+    if points and (click_effect in POINT_EFFECTS or not boxes):
+        new_points = points[:-1]
+        vis_img = draw_boxes_on_image(clean_img, boxes, labels, None, crop_box, new_points)
+        return vis_img, None, boxes, labels, gr.update(), crop_box, gr.update(), new_points
+
+    # Case 3: Remove last box
+    # Note: We don't undo crop box here easily unless we track history.
     if boxes:
-        boxes.pop()
-        labels.pop()
-        vis_img = draw_boxes_on_image(clean_img, boxes, labels, None, crop_box)
-        new_df = format_box_list(boxes, labels)
-        return vis_img, None, boxes, labels, new_df, crop_box, gr.update()
-        
-    # Case 3: Nothing to undo
-    return gr.update(), None, boxes, labels, gr.update(), crop_box, gr.update()
+        new_boxes, new_labels = boxes[:-1], labels[:-1]
+        vis_img = draw_boxes_on_image(clean_img, new_boxes, new_labels, None, crop_box, points)
+        new_df = format_box_list(new_boxes, new_labels)
+        return vis_img, None, new_boxes, new_labels, new_df, crop_box, gr.update(), points
+
+    # Case 4: Nothing to undo
+    return gr.update(), None, boxes, labels, gr.update(), crop_box, gr.update(), points

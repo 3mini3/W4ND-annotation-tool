@@ -1,3 +1,6 @@
+import uuid
+from collections import OrderedDict
+
 import torch
 import numpy as np
 from PIL import Image
@@ -8,7 +11,7 @@ from transformers import (
     Sam3TrackerModel, Sam3TrackerProcessor, # type: ignore
     logging as transformers_logging
 )
-from .schemas import ObjectState, SelectorInput
+from .schemas import ObjectState, PointClick, SelectorInput
 from typing import Optional, Any
 
 # Suppress specific warnings
@@ -17,6 +20,12 @@ warnings.filterwarnings("ignore", message=".*You are using a model of type sam3_
 transformers_logging.set_verbosity_error()
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
+# The tracker (refinement, point prompts) moves to the CPU when the GPU is full (beside Molmo3)
+trk_device = device
+# GPU memory kept free for Molmo3 when deciding where the tracker goes
+MOLMO_RESERVE_GB = 1.5
+# Text-prompt model, fixed at startup: "sam3" or a Molmo3 choice (molmo.MODEL_CHOICES)
+TEXT_MODEL = "sam3"
 
 # Global Models (loaded once)
 _IMG_MODEL: Optional[Any] = None
@@ -24,11 +33,94 @@ _IMG_PROCESSOR: Optional[Any] = None
 _TRK_MODEL: Optional[Any] = None
 _TRK_PROCESSOR: Optional[Any] = None
 
-def load_models():
-    global _IMG_MODEL, _IMG_PROCESSOR, _TRK_MODEL, _TRK_PROCESSOR
-    if _IMG_MODEL is not None: return
+# Image embeddings of recent refine crops: (image key, crop box) -> (embeddings, original sizes).
+# Clicks on the same mask usually keep its crop, so only the first click runs the image encoder.
+_EMBED_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+EMBED_CACHE_SIZE = 6
+
+
+def _image_key(image: Image.Image) -> str:
+    """A key that stays with this image object (ids can be reused after it's freed)."""
+    key = getattr(image, "_sam3_key", None)
+    if key is None:
+        key = uuid.uuid4().hex
+        image._sam3_key = key
+    return key
+
+
+def _crop_embeddings(key: tuple, crop: Image.Image):
+    """Embeddings of a crop for the tracker, from the cache if it was encoded recently."""
+    cached = _EMBED_CACHE.get(key)
+    if cached is not None:
+        _EMBED_CACHE.move_to_end(key)
+        return cached
+    image_inputs = _TRK_PROCESSOR(images=crop, return_tensors="pt").to(trk_device)
+    cached = (_TRK_MODEL.get_image_embeddings(image_inputs["pixel_values"]), image_inputs["original_sizes"])
+    _EMBED_CACHE[key] = cached
+    while len(_EMBED_CACHE) > EMBED_CACHE_SIZE:
+        _EMBED_CACHE.popitem(last=False)
+    return cached
+
+# facebook/sam3 stores the tracker under "tracker_model." (plus its own neck and the detector's
+# backbone). transformers 5.0 renamed these on load; 5.5 no longer does, and then silently leaves
+# the mask decoder and prompt encoder at random init (masks come out ~2x too big). So name them here.
+TRACKER_KEY_MAPPING = {
+    r"^tracker_model\.(.+)": r"\1",
+    r"^detector_model\.vision_encoder\.backbone\.": "vision_encoder.backbone.",
+    r"^tracker_neck\.": "vision_encoder.neck.",
+}
+
+def _load_tracker(local_only: bool, reserve_gb: float = 0.0):
+    """The SAM3 tracker on the GPU, or on the CPU when it doesn't fit there
+    (with `reserve_gb` left over for another model's activations)."""
+    global _TRK_MODEL, _TRK_PROCESSOR, trk_device
+    _TRK_PROCESSOR = Sam3TrackerProcessor.from_pretrained("facebook/sam3", local_files_only=local_only)
+    model, info = Sam3TrackerModel.from_pretrained(
+        "facebook/sam3", local_files_only=local_only, key_mapping=TRACKER_KEY_MAPPING, output_loading_info=True
+    )
+    if info["missing_keys"]:
+        raise RuntimeError(f"SAM3 tracker weights missing after load: {sorted(info['missing_keys'])[:5]} ...")
+    trk_device = device
+    if device == "cuda":
+        # Windows doesn't fail when the GPU is full: it spills into shared memory and everything
+        # crawls. So check the room first, keeping some for the other model's activations.
+        free, _ = torch.cuda.mem_get_info()
+        need = sum(p.numel() * p.element_size() for p in model.parameters()) + reserve_gb * 2**30
+        if free < need:
+            print(f"⚠️  {free / 2**30:.1f} GB GPU memory left, the SAM3 tracker needs {need / 2**30:.1f} GB: "
+                  "it runs on the CPU (clicks are slower)")
+            trk_device = "cpu"
+    try:
+        _TRK_MODEL = model.to(trk_device)
+    except torch.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        print("⚠️  No GPU memory left for the SAM3 tracker: it runs on the CPU (clicks are slower)")
+        _TRK_MODEL = model.to("cpu")
+        trk_device = "cpu"
+
+
+def load_models(text_model: Optional[str] = None):
+    """Load the models once. `text_model`: "sam3" (default) or a Molmo3 choice; with Molmo3,
+    SAM3's text model isn't loaded, only its tracker (loaded after Molmo3, so Molmo3 gets the GPU)."""
+    global _IMG_MODEL, _IMG_PROCESSOR, _TRK_MODEL, _TRK_PROCESSOR, TEXT_MODEL
+    from . import molmo
+    if text_model:
+        if text_model not in molmo.MODEL_CHOICES:
+            raise ValueError(f"Unknown model '{text_model}'. Choose one of: {', '.join(molmo.MODEL_CHOICES)}")
+        TEXT_MODEL = text_model
+    if _TRK_MODEL is not None and (_IMG_MODEL is not None or molmo.is_molmo(TEXT_MODEL)): return
 
     print(f"🖥️  Using compute device: {device}")
+    if molmo.is_molmo(TEXT_MODEL):
+        molmo.load(TEXT_MODEL)
+        print("⏳ Loading the SAM3 tracker (refinement)...")
+        # Molmo3 needs room for its activations (images are split into up to 8 crops)
+        try:
+            _load_tracker(True, reserve_gb=MOLMO_RESERVE_GB)
+        except OSError:
+            _load_tracker(False, reserve_gb=MOLMO_RESERVE_GB)
+        print(f"✅ All models loaded! Text prompts: {TEXT_MODEL}, tracker on {trk_device}")
+        return
     print("⏳ Loading SAM3 Models...")
     
     # Use local_files_only=True to skip network checks (faster, more consistent)
@@ -40,16 +132,14 @@ def load_models():
         _IMG_PROCESSOR = Sam3Processor.from_pretrained("facebook/sam3", local_files_only=local_only)
         
         # 2. Refiner (Sam3TrackerModel)
-        _TRK_MODEL = Sam3TrackerModel.from_pretrained("facebook/sam3", local_files_only=local_only).to(device)
-        _TRK_PROCESSOR = Sam3TrackerProcessor.from_pretrained("facebook/sam3", local_files_only=local_only)
+        _load_tracker(local_only)
         
     except OSError:
         # Models not cached, need to download first
         print(f"⚠️  Models not in cache, downloading... (this only happens once)")
         _IMG_MODEL = Sam3Model.from_pretrained("facebook/sam3").to(device)
         _IMG_PROCESSOR = Sam3Processor.from_pretrained("facebook/sam3")
-        _TRK_MODEL = Sam3TrackerModel.from_pretrained("facebook/sam3").to(device)
-        _TRK_PROCESSOR = Sam3TrackerProcessor.from_pretrained("facebook/sam3")
+        _load_tracker(False)
     
     print(f"✅ All models loaded!")
 
@@ -69,6 +159,15 @@ def search_objects(selector_input: SelectorInput) -> list[ObjectState]:
     """
     Stage A: The Selector
     """
+    from . import molmo
+    if molmo.is_molmo(TEXT_MODEL):
+        # Molmo3 takes text only; boxes are SAM3 examples (the UI warns about them)
+        if selector_input.prompts:
+            searches = [(item.prompt, item.label) for item in selector_input.prompts]
+        else:
+            searches = [(selector_input.text, selector_input.class_name_override or selector_input.text or "Object")]
+        return molmo.search(TEXT_MODEL, selector_input.image, searches, selector_input.crop_box)
+
     if _IMG_MODEL is None: load_models()
     assert _IMG_MODEL is not None
     assert _IMG_PROCESSOR is not None
@@ -123,7 +222,7 @@ def search_objects(selector_input: SelectorInput) -> list[ObjectState]:
              input_labels = [selector_input.input_labels]
     
     print(f"🔍 Search Inputs:")
-    print(f"   - Text: '{selector_input.text}'")
+    print(f"   - Text: {[p.prompt for p in selector_input.prompts] or selector_input.text}")
     print(f"   - Boxes: {input_boxes}")
     print(f"   - Box Labels: {input_labels if 'input_labels' in locals() else 'None'}")
     print(f"   - Image Size: {image.size}")
@@ -141,34 +240,59 @@ def search_objects(selector_input: SelectorInput) -> list[ObjectState]:
     # User instruction: Pass [None] if text is empty, do not pass "" or None
     # text_input = [selector_input.text] if (selector_input.text and selector_input.text.strip()) else [None]
 
-    # Construct arguments dynamically to omit missing inputs
-    processor_kwargs = {
-        "images": image,
-        "return_tensors": "pt"
-    }
-    
-    if selector_input.text and selector_input.text.strip():
-        processor_kwargs["text"] = [selector_input.text]
-        
-    if input_boxes is not None:
-        processor_kwargs["input_boxes"] = input_boxes
-        
-    if input_labels is not None:
-        processor_kwargs["input_boxes_labels"] = input_labels
+    # Each entry is (text or None, class name). A preset has several, a normal search has one.
+    if selector_input.prompts:
+        searches = [(item.prompt, item.label) for item in selector_input.prompts]
+    else:
+        text = selector_input.text if (selector_input.text and selector_input.text.strip()) else None
+        searches = [(text, selector_input.class_name_override or selector_input.text or "Object")]
 
-    inputs = _IMG_PROCESSOR(**processor_kwargs).to(device)
-    
-    with torch.no_grad():
-        outputs = _IMG_MODEL(**inputs)
-        
-    results = _IMG_PROCESSOR.post_process_instance_segmentation(
-        outputs, 
-        threshold=0.4, # Configurable?
-        target_sizes=inputs.get("original_sizes").tolist()
-    )[0]
-    
     candidates = []
-    raw_masks = results['masks'].cpu().numpy() # [N, H, W] or [N, 1, H, W]
+    with torch.no_grad():
+        # The vision encoder is the slow part and doesn't depend on the prompt: run it once.
+        image_inputs = _IMG_PROCESSOR(images=image, return_tensors="pt").to(device)
+        vision_embeds = _IMG_MODEL.get_vision_features(pixel_values=image_inputs["pixel_values"])
+
+        for text, class_name in searches:
+            # Construct arguments dynamically to omit missing inputs
+            processor_kwargs = {
+                "original_sizes": image_inputs["original_sizes"],
+                "return_tensors": "pt"
+            }
+            if text is not None:
+                processor_kwargs["text"] = [text]
+            if input_boxes is not None:
+                processor_kwargs["input_boxes"] = input_boxes
+            if input_labels is not None:
+                processor_kwargs["input_boxes_labels"] = input_labels
+
+            inputs = _IMG_PROCESSOR(**processor_kwargs).to(device)
+            original_sizes = inputs.pop("original_sizes")
+            outputs = _IMG_MODEL(vision_embeds=vision_embeds, **inputs)
+
+            results = _IMG_PROCESSOR.post_process_instance_segmentation(
+                outputs,
+                threshold=0.4, # Configurable?
+                target_sizes=original_sizes.tolist()
+            )[0]
+
+            found = _results_to_objects(
+                results, class_name, selector_input.crop_box,
+                (original_w, original_h), (crop_offset_x, crop_offset_y)
+            )
+            print(f"   - '{text}' -> {len(found)} x '{class_name}'")
+            candidates.extend(found)
+
+    return candidates
+
+def _results_to_objects(results, class_name, crop_box, image_size, crop_offset) -> list[ObjectState]:
+    """Convert post-processed results to full-image objects of one class."""
+    original_w, original_h = image_size
+    crop_offset_x, crop_offset_y = crop_offset
+
+    candidates = []
+    # The processor returns integer masks, the rest of the app uses boolean ones
+    raw_masks = results['masks'].cpu().numpy().astype(bool) # [N, H, W] or [N, 1, H, W]
     raw_scores = results['scores'].cpu().numpy()
     
     if raw_masks.ndim == 4: raw_masks = raw_masks.squeeze(1)
@@ -177,7 +301,7 @@ def search_objects(selector_input: SelectorInput) -> list[ObjectState]:
         # mask is boolean/binary for the CROPPED image
         
         # Restore to full size if cropped
-        if selector_input.crop_box:
+        if crop_box:
             full_mask = np.zeros((original_h, original_w), dtype=bool)
             # Paste cropped mask back
             # mask shape is (crop_h, crop_w)
@@ -188,16 +312,82 @@ def search_objects(selector_input: SelectorInput) -> list[ObjectState]:
         anchor_box = get_bbox_from_mask(mask)
         if anchor_box is None: continue
         
-        final_name = selector_input.class_name_override or selector_input.text or "Object"
-        
         candidates.append(ObjectState(
             score=float(raw_scores[idx]),
             anchor_box=anchor_box,
             binary_mask=mask,
             initial_mask=mask, # Save copy for undo
-            class_name=final_name
+            class_name=class_name
         ))
         
+    return candidates
+
+def group_points(points: list[PointClick]) -> list[list[PointClick]]:
+    """One group per include point. Each exclude point joins its nearest include point."""
+    groups = [[p] for p in points if p.label == 1]
+    for p in points:
+        if p.label == 1 or not groups: continue
+        nearest = min(groups, key=lambda g: (g[0].x - p.x) ** 2 + (g[0].y - p.y) ** 2)
+        nearest.append(p)
+    return groups
+
+def segment_points(image: Image.Image, points: list[PointClick], crop_box: Optional[list[int]] = None) -> list[ObjectState]:
+    """Segment one object per include point, without text or box prompts."""
+    if _TRK_MODEL is None: load_models()
+    assert _TRK_MODEL is not None
+    assert _TRK_PROCESSOR is not None
+
+    image = image.convert("RGB")
+    original_w, original_h = image.size
+
+    ox, oy = 0, 0
+    if crop_box:
+        cx1, cy1 = max(0, crop_box[0]), max(0, crop_box[1])
+        cx2, cy2 = min(original_w, crop_box[2]), min(original_h, crop_box[3])
+        if cx2 > cx1 and cy2 > cy1:
+            image = image.crop((cx1, cy1, cx2, cy2))
+            ox, oy = cx1, cy1
+    crop_w, crop_h = image.size
+
+    # Points outside the crop can't be segmented
+    points = [p for p in points if ox <= p.x < ox + crop_w and oy <= p.y < oy + crop_h]
+    groups = group_points(points)
+    if not groups: return []
+
+    print(f"📍 Segmenting {len(groups)} point object(s) on {image.size}")
+
+    candidates = []
+    with torch.no_grad():
+        image_inputs = _TRK_PROCESSOR(images=image, return_tensors="pt").to(trk_device)
+        sizes = image_inputs["original_sizes"]
+        embeddings = _TRK_MODEL.get_image_embeddings(image_inputs["pixel_values"])
+
+        for group in groups:
+            inputs = _TRK_PROCESSOR(
+                original_sizes=sizes,
+                input_points=[[[[float(p.x - ox), float(p.y - oy)] for p in group]]],
+                input_labels=[[[p.label for p in group]]],
+                return_tensors="pt"
+            ).to(trk_device)
+            inputs.pop("original_sizes")
+            outputs = _TRK_MODEL(image_embeddings=embeddings, multimask_output=False, **inputs)
+            crop_mask = _TRK_PROCESSOR.post_process_masks(
+                outputs.pred_masks.cpu(), sizes.cpu(), binarize=True
+            )[0][0, 0].numpy()
+
+            mask = np.zeros((original_h, original_w), dtype=bool)
+            mask[oy:oy+crop_h, ox:ox+crop_w] = crop_mask
+            anchor_box = get_bbox_from_mask(mask)
+            if anchor_box is None: continue
+
+            candidates.append(ObjectState(
+                score=float(outputs.iou_scores[0, 0, 0]),
+                anchor_box=anchor_box,
+                binary_mask=mask,
+                initial_mask=mask,
+                class_name=group[0].class_name or "Object"
+            ))
+
     return candidates
 
 def refine_object(image: Image.Image, obj_state: ObjectState) -> np.ndarray:
@@ -214,6 +404,7 @@ def refine_object(image: Image.Image, obj_state: ObjectState) -> np.ndarray:
     assert _TRK_PROCESSOR is not None
     
     original_w, original_h = image.size
+    image_key = _image_key(image)
     image = image.convert("RGB")
     
     # --- Dynamic Cropping Logic ---
@@ -277,20 +468,22 @@ def refine_object(image: Image.Image, obj_state: ObjectState) -> np.ndarray:
     # So we need to wrap it in [ [ ... ] ] for Image and Object levels
     input_labels = [[obj_state.input_labels]]
     
-    inputs = _TRK_PROCESSOR(
-        images=image,
-        input_boxes=input_boxes,
-        input_points=input_points,
-        input_labels=input_labels,
-        return_tensors="pt"
-    ).to(device)
-    
     with torch.no_grad():
-        outputs = _TRK_MODEL(**inputs, multimask_output=False)
-        
+        # The image encoder runs once per crop; later clicks reuse its embeddings
+        embeddings, sizes = _crop_embeddings((image_key, cx1, cy1, cx2, cy2), image)
+        inputs = _TRK_PROCESSOR(
+            original_sizes=sizes,
+            input_boxes=input_boxes,
+            input_points=input_points,
+            input_labels=input_labels,
+            return_tensors="pt"
+        ).to(trk_device)
+        inputs.pop("original_sizes")
+        outputs = _TRK_MODEL(image_embeddings=embeddings, multimask_output=False, **inputs)
+
     masks = _TRK_PROCESSOR.post_process_masks(
-        outputs.pred_masks.cpu(), 
-        inputs["original_sizes"], 
+        outputs.pred_masks.cpu(),
+        sizes.cpu(),
         binarize=True
     )[0]
     

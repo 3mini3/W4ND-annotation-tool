@@ -1,3 +1,4 @@
+import argparse
 import gradio as gr
 import numpy as np
 import os
@@ -6,125 +7,97 @@ from PIL import Image, ImageDraw, ImageFont
 from src.sam3_annotation_tool.theme import CustomBlueTheme
 from src.sam3_annotation_tool.controller import controller
 from src.sam3_annotation_tool.inference import load_models
+from src.sam3_annotation_tool import presets
 from src.sam3_annotation_tool.utils import apply_mask_overlay, get_bbox_from_mask
 from src.sam3_annotation_tool.view_helpers import (
     draw_boxes_on_image, format_box_list, parse_dataframe, on_dataframe_change,
     delete_checked_boxes, on_upload, on_input_image_select, undo_last_click,
-    on_crop_dataframe_change, format_crop_box
+    on_crop_dataframe_change, format_crop_box, POINT_EFFECTS
 )
+from src.sam3_annotation_tool import editor, labeler, molmo
+from src.sam3_annotation_tool.schemas import PointClick
 
 # Dynamically load example images from the example_img folder
 EXAMPLE_IMAGES = sorted(glob.glob("example_img/*.jpg") + glob.glob("example_img/*.png") + glob.glob("example_img/*.jpeg"))
 
+# Text-prompt model, fixed at startup: python app.py --model molmo3-8b-4bit (or SAM3_MODEL=...)
+_parser = argparse.ArgumentParser(description="SAM3 annotation tool")
+_parser.add_argument("--model", default=os.environ.get("SAM3_MODEL", molmo.SAM3), choices=molmo.MODEL_CHOICES,
+                     help="Model for text prompts and presets. Molmo3 choices keep only SAM3's tracker "
+                          "(clicks, points, Refine Masks). Default: sam3")
+ARGS, _ = _parser.parse_known_args()
+
 # Load models immediately on startup
-load_models()
+load_models(ARGS.model)
+TEXT_MODEL_LABEL = "SAM3" if ARGS.model == molmo.SAM3 else ARGS.model
 
 app_theme = CustomBlueTheme()
 
 # --- Helper Functions ---
 # (Moved to src/view_helpers.py)
 
-def run_inference_step1(clean_image, text_prompt, boxes, labels, class_name_override, crop_box=None):
-    """Step 1: Run Inference and switch screens."""
-    print(f"🖱️  Run Inference Clicked! Prompt: '{text_prompt}', Override: '{class_name_override}', Boxes: {len(boxes)}, Crop: {crop_box}")
+def run_inference_step1(clean_image, text_prompt, boxes, labels, class_name_override, crop_box=None, preset_name=None, points=None):
+    """Run inference, add every result to the image's masks and open the editor."""
+    model = ARGS.model
+    print(f"🖱️  Run Inference Clicked! Model: {model}, Preset: {preset_name}, Prompt: '{text_prompt}', Override: '{class_name_override}', Boxes: {len(boxes)}, Crop: {crop_box}")
     
     if clean_image is None: 
         raise gr.Error("Please upload an image.")
-    if not text_prompt and not boxes: 
-        raise gr.Error("Please enter a text prompt or add box prompts.")
+    if not preset_name and not text_prompt and not boxes and not points: 
+        raise gr.Error("Please enter a text prompt, add boxes or points, or select a preset.")
         
     # Only set image if not in playlist mode (to avoid resetting project state)
     if not controller.project.playlist:
         controller.set_image(clean_image)
     
     try:
-        candidates = controller.search_and_add(text_prompt, boxes, labels, class_name_override, crop_box)
+        if points:
+            # Points are used on their own: each include point becomes one object
+            default_class = (not preset_name and (class_name_override or text_prompt)) or "Object"
+            clicks = [PointClick(x=x, y=y, label=lbl, class_name=name or default_class) for x, y, lbl, name in points]
+            expected = sum(c.label == 1 for c in clicks)
+            if expected == 0:
+                raise gr.Error("Add at least one Include Point.")
+            candidates = controller.search_points(clicks, crop_box)
+            if len(candidates) < expected:
+                gr.Warning(f"{expected - len(candidates)} point(s) gave no mask (outside the crop area?).")
+            if text_prompt or boxes or preset_name:
+                gr.Info("Only the points were used for this run.")
+            if molmo.is_molmo(model):
+                gr.Info("Points are segmented with SAM3.")
+        elif preset_name:
+            items = presets.get_preset(preset_name)
+            candidates = controller.search_preset(items, crop_box)
+            found_classes = {cand.class_name for cand in candidates}
+            missing = [item.label for item in items if item.label not in found_classes]
+            if missing:
+                gr.Warning(f"Nothing found for: {', '.join(missing)}")
+            if boxes:
+                gr.Warning("Added boxes are not used when running a preset.")
+        else:
+            if molmo.is_molmo(model):
+                if not text_prompt:
+                    raise gr.Error(f"{model} needs a text prompt (boxes only work with SAM3).")
+                if boxes:
+                    gr.Warning(f"Added boxes are not used by {model}, only the text prompt.")
+            candidates = controller.search_and_add(text_prompt, boxes, labels, class_name_override, crop_box)
         print(f"✅ Search returned {len(candidates)} candidates.")
+        if candidates:
+            controller.add_candidates_to_store(candidates, range(len(candidates)))
+            controller.auto_save()
+        else:
+            gr.Warning("No masks found.")
+    except gr.Error:
+        raise
     except Exception as e:
         print(f"❌ Error during search: {e}")
         raise gr.Error(f"Inference failed: {str(e)}")
         
-    # Return candidates, image, and screen visibility updates
     return (
-        candidates,
-        clean_image,
-        gr.update(selected=2), # Switch to Results Tab
+        gr.update(selected=3) if candidates else gr.update(), # Open the editor
         gr.update(choices=controller.project.prompt_history),
         gr.update(choices=controller.project.class_name_history)
     )
-
-def render_results_step2(candidates, image):
-    """Step 2: Render List and Preview."""
-    if image is None: return gr.update(), gr.update(), set()
-    
-    print("🖼️  Rendering results...")
-    
-    # Preview Image (All candidates dim)
-    preview_img = controller.get_candidate_preview(candidates, selected_index=None)
-        
-    # List Items
-    list_items = []
-    for i, cand in enumerate(candidates):
-        label = f"ID {i+1}: {cand.class_name} ({cand.score:.2f})"
-        list_items.append(label)
-        
-    return (
-        gr.update(choices=list_items, value=[]),
-        gr.update(value=preview_img),
-        set() # Reset selected indices
-    )
-
-def on_selection_change(selected_values, candidates):
-    """Handle selection change in checkbox group."""
-    # Reconstruct indices from selected values
-    # Value format: "ID {i+1}: ..."
-    selected_indices = set()
-    
-    # Create a map of label -> index for robust lookup
-    label_map = {}
-    for i, cand in enumerate(candidates):
-        label = f"ID {i+1}: {cand.class_name} ({cand.score:.2f})"
-        label_map[label] = i
-        
-    for val in selected_values:
-        if val in label_map:
-            selected_indices.add(label_map[val])
-            
-    # Update Preview Image
-    # Pass the set of selected indices to highlight them
-    preview_img = controller.get_candidate_preview(candidates, selected_index=selected_indices)
-    
-    return gr.update(value=preview_img), selected_indices
-
-def select_all_candidates(candidates):
-    """Select all candidates."""
-    if not candidates: return gr.update(), gr.update(), set()
-    
-    all_indices = set(range(len(candidates)))
-    
-    list_items = []
-    for i, cand in enumerate(candidates):
-        label = f"ID {i+1}: {cand.class_name} ({cand.score:.2f})"
-        list_items.append(label)
-        
-    # Preview Image - Highlight ALL
-    preview_img = controller.get_candidate_preview(candidates, selected_index=all_indices)
-        
-    return gr.update(value=preview_img), gr.update(value=list_items), all_indices
-
-def deselect_all_candidates(candidates):
-    """Deselect all candidates."""
-    if not candidates: return gr.update(), gr.update(), set()
-    
-    # Preview Image
-    preview_img = controller.get_candidate_preview(candidates, selected_index=None)
-        
-    return gr.update(value=preview_img), gr.update(value=[]), set()
-
-def add_to_store_wrapper(candidates, selected_indices):
-    if not selected_indices: raise gr.Error("No masks selected.")
-    # Convert set to list
-    return add_to_store(candidates, list(selected_indices))
 
 def toggle_click_mode(current_mode):
     """Toggle between Include and Exclude."""
@@ -132,21 +105,28 @@ def toggle_click_mode(current_mode):
         return "Exclude (Red)"
     return "Include (Green)"
 
-def revert_object_refinement(obj_id):
-    """Revert object to initial state."""
-    if not obj_id: return gr.update()
-    controller.revert_object(obj_id)
-    return init_editor(obj_id)[0]
+EXPORT_FORMAT_CHOICES = [("Mask (segmentation)", "mask"), ("BBox (detection)", "bbox")]
 
-def export_results(output_path, export_type="YOLO", zip_output=False):
+def select_all_formats(select_all):
+    """Export "Select All" checkbox: tick every format, or go back to masks only."""
+    return [value for _, value in EXPORT_FORMAT_CHOICES] if select_all else ["mask"]
+
+def all_formats_selected(formats):
+    return set(formats or []) == {value for _, value in EXPORT_FORMAT_CHOICES}
+
+def export_results(output_path, export_type="YOLO", zip_output=False, label_rows=None, formats=("mask",)):
     """Export results to output folder."""
-    print(f"📦  Exporting results to {output_path} (Type: {export_type}, Zip: {zip_output})...")
-    
+    print(f"📦  Exporting results to {output_path} (Type: {export_type}, Formats: {formats}, Zip: {zip_output})...")
+
     if "Not supported yet" in export_type:
         raise gr.Error(f"Export type '{export_type}' is not supported yet.")
-        
+    if not formats:
+        raise gr.Error("Choose at least one thing to export: Mask or BBox.")
+
     try:
-        res = controller.export_data(output_path, purge=True, zip_output=zip_output)
+        controller.set_label_rows(label_rows)
+        controller.auto_save() # Keep the labels with the project
+        res = controller.export_data(output_path, purge=True, zip_output=zip_output, formats=formats)
         if res:
             _, msg = res
             return msg
@@ -154,13 +134,6 @@ def export_results(output_path, export_type="YOLO", zip_output=False):
             return "Export failed: No data to export."
     except Exception as e:
         return f"Export failed: {e}"
-
-def add_to_store(candidates, selected_indices):
-    if not selected_indices: raise gr.Error("No masks selected.")
-    
-    controller.add_candidates_to_store(candidates, selected_indices)
-    
-    return "Added to Store!", gr.update(selected=3) # Go to Editor Tab
 
 # --- UI Layout ---
 
@@ -199,6 +172,112 @@ thead th:first-child input[type="checkbox"] { display: none !important; }
 
 /* Scrollable Radio List */
 .scrollable-radio { max-height: 200px !important; overflow-y: auto !important; border: 1px solid #e5e7eb; padding: 5px; border-radius: 5px; }
+
+/* Editor hover: the data element only carries the mask map */
+#editor-hover-data { display: none !important; }
+#refine_image { position: relative; }
+.hover-label {
+    position: absolute; right: 8px; bottom: 8px; z-index: 10001; pointer-events: none;
+    background: rgba(0, 0, 0, 0.75); color: white; padding: 2px 8px; border-radius: 4px;
+    font-size: 14px; display: none;
+}
+
+/* Editor header: title, refresh icon and counter on the left, image actions on the right */
+#editor-header { align-items: center !important; gap: 8px !important; flex-wrap: nowrap !important; }
+#editor-header > * { flex: 0 0 auto !important; width: auto !important; min-width: 0 !important; }
+#editor-header #editor-img-counter { margin-left: 8px; }
+#editor-header #editor-header-actions { margin-left: auto !important; gap: 6px !important; flex-wrap: nowrap !important; }
+#editor-header-actions button { padding: 4px 10px !important; font-size: 0.8em !important; white-space: nowrap !important; }
+#refresh-editor-btn { padding: 2px 8px !important; }
+
+/* Hidden carriers for right clicks and click history actions */
+#editor-right-click, #editor-history-action, #editor-number-click, #editor-confirmed,
+#labels-select, #labels-set, #labels-paint, #labels-class, #labels-merge { display: none !important; }
+/* Labels page */
+#labels-header { align-items: center !important; gap: 8px !important; flex-wrap: nowrap !important; }
+#labels-header > * { flex: 0 0 auto !important; width: auto !important; min-width: 0 !important; }
+#labels-header h3 { margin: 0; white-space: nowrap; }
+#labels-header button { white-space: nowrap !important; }
+#labels-header #labels-header-actions { margin-left: auto !important; gap: 6px !important; flex-wrap: nowrap !important; }
+#labels-header-actions button { padding: 4px 10px !important; font-size: 0.8em !important; flex: 0 0 auto !important; width: auto !important; }
+.lp-hint { font-size: 11px; opacity: 0.7; margin-top: 4px; }
+.lp-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+.label-classes { width: 100%; font-size: 12px; border-collapse: collapse; }
+.label-classes th, .label-classes td { padding: 2px 6px; text-align: left; }
+.label-classes tr[data-index] { cursor: pointer; }
+.label-classes tr[data-index]:hover td { background: var(--background-fill-secondary); }
+.label-classes.empty { font-size: 12px; opacity: 0.6; }
+.label-palette { display: flex; flex-wrap: wrap; gap: 4px; }
+.label-palette.empty { font-size: 12px; opacity: 0.6; }
+.lp-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; font-size: 12px;
+           border-radius: 4px; border: 1px solid var(--border-color-primary); background: var(--button-secondary-background-fill);
+           color: var(--body-text-color); cursor: pointer; }
+.lp-chip:hover { border-color: var(--color-accent); }
+.lp-chip.current { border-color: var(--color-accent); background: var(--color-accent-soft); }
+.lp-chip kbd { font-size: 10px; padding: 0 4px; border-radius: 3px; background: rgba(0,0,0,0.35); font-family: inherit; }
+#label-name-row { align-items: center; }
+
+/* Compact editor side panel */
+#editor-side { gap: 8px !important; }
+#editor-side button { padding-top: 3px !important; padding-bottom: 3px !important; }
+.panel-title { font-weight: 600; font-size: 0.85em; margin: 0 0 4px 0; }
+.panel-title p { margin: 0 !important; }
+#mask-panel { padding: 6px !important; gap: 4px !important; }
+/* Score / duplicate sliders: one compact line each */
+.mask-tool-row .block { padding: 2px 8px !important; }
+.mask-tool-row .head { margin-bottom: 0 !important; }
+.mask-tool-row .reset-button, .mask-tool-row .min_value, .mask-tool-row .max_value { display: none !important; }
+.mask-tool-row label span { font-size: 12px !important; padding: 0 !important; }
+.mask-tool-row input[type=number] { width: 56px !important; padding: 0 4px !important; }
+#mask-list { max-height: 260px !important; overflow-y: auto !important; }
+#label-btns button { font-size: 0.8em !important; }
+#click-mode .wrap { flex-wrap: nowrap !important; gap: 4px !important; }
+#click-mode label { padding: 2px 8px !important; }
+#mask-list label { padding: 2px 6px !important; font-size: 0.85em !important; }
+
+/* Click history */
+.click-history { height: 66px; overflow-y: auto; font-size: 12px; } /* 3 rows */
+.click-history.empty { opacity: 0.6; padding: 4px; }
+.ch-row { display: flex; align-items: center; gap: 6px; height: 22px; box-sizing: border-box; padding: 0 4px; border-radius: 4px; cursor: default; }
+.ch-row:hover { background: rgba(127, 127, 127, 0.25); }
+.ch-row.other { opacity: 0.45; }
+.ch-step { width: 22px; text-align: right; opacity: 0.7; }
+.ch-sign { width: 12px; font-weight: 700; }
+.ch-row.include .ch-sign { color: #22c55e; }
+.ch-row.exclude .ch-sign { color: #ef4444; }
+.ch-mask { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ch-sel { opacity: 0.7; white-space: nowrap; }
+.ch-actions { display: none; gap: 2px; }
+.ch-row:hover .ch-actions { display: flex; }
+.ch-actions button { padding: 0 4px !important; font-size: 12px; line-height: 16px; border-radius: 3px; background: rgba(127,127,127,0.3); }
+
+/* Stats under the image */
+.mask-stats { display: flex; gap: 24px; font-size: 12px; align-items: flex-start; }
+.mask-stats table { border-collapse: collapse; }
+.mask-stats th, .mask-stats td { padding: 1px 8px 1px 0; text-align: left; }
+.mask-stats td:nth-last-child(-n+2) { text-align: right; }
+.ms-title { font-weight: 600; margin-bottom: 4px; }
+/* Header + 5 rows, the rest scrolls */
+.ms-scroll { max-height: 116px; overflow-y: auto; overflow-x: hidden; padding-right: 12px; }
+.mask-stats tr { height: 19px; }
+.mask-stats th { position: sticky; top: 0; background: var(--block-background-fill); }
+
+/* Editor / Labels fit the window: the image and the side panel get the height left over */
+#refine_image img, #label_image img { max-height: calc(100vh - 330px) !important; }
+#editor-side, #labels-side { max-height: calc(100vh - 150px); overflow-y: auto; overflow-x: hidden; flex-wrap: nowrap !important; }
+#mask-list { max-height: max(90px, calc(100vh - 720px)) !important; }
+#labels-mask-list { max-height: max(100px, calc(100vh - 700px)) !important; overflow-y: auto !important; }
+#class-select { max-height: 84px; overflow-y: auto; }
+#class-select label { padding: 2px 6px !important; font-size: 0.85em !important; }
+#click-mode-row { align-items: stretch !important; flex-wrap: nowrap !important; }
+#click-mode-row > * { min-width: 0 !important; }
+#click-mode { flex: 1 1 auto !important; }
+#editor-undo-btn { flex: 0 0 auto !important; width: auto !important; min-width: 0 !important; padding: 0 12px !important;
+                   margin-left: auto; align-self: stretch; white-space: nowrap; }
+#merge-history-panel .row { align-items: center; }
+#labels-undo-merge-btn { padding: 2px 10px !important; font-size: 0.8em !important; }
+#labels-mask-list label { padding: 2px 6px !important; font-size: 0.85em !important; }
+#labels-classes { max-height: 170px; overflow-y: auto; }
 
 /* Hide Footer */
 footer { display: none !important; }
@@ -263,12 +342,45 @@ function setupInteractions() {
             container.style.overflow = 'hidden';
             
             let scale = 1, pointX = 0, pointY = 0, startX = 0, startY = 0, isDragging = false;
+            // The transform as drawn now (it can lag behind scale/pointX/Y while animating)
+            const drawn = (img) => {
+                const t = getComputedStyle(img).transform;
+                return new DOMMatrixReadOnly(t === 'none' ? undefined : t);
+            };
+            // A new image element starts unzoomed: continue from what it shows
+            let lastImg = null;
+            const follow = (img) => {
+                if (img === lastImg) return;
+                lastImg = img;
+                const m = drawn(img);
+                scale = m.a; pointX = m.e; pointY = m.f;
+            };
+
+            // Zoom so that the box (image pixels) sits in the middle at a comfortable size
+            container._zoomTo = (box) => {
+                const img = container.querySelector('img');
+                if (!img || !img.naturalWidth || !img.offsetWidth) return;
+                const k = img.offsetWidth / img.naturalWidth; // image pixels -> unzoomed layout pixels
+                const cr = container.getBoundingClientRect(), r = img.getBoundingClientRect();
+                // Unzoomed position: take off the translation as drawn right now
+                const now = drawn(img);
+                const left = r.left - cr.left - now.e, top = r.top - cr.top - now.f;
+                lastImg = img;
+                const bw = Math.max(1, (box[2] - box[0]) * k), bh = Math.max(1, (box[3] - box[1]) * k);
+                scale = Math.min(6, Math.max(1, Math.min(cr.width * 0.45 / bw, cr.height * 0.45 / bh)));
+                const cx = (box[0] + box[2]) / 2 * k, cy = (box[1] + box[3]) / 2 * k;
+                pointX = scale === 1 ? 0 : cr.width / 2 - left - cx * scale;
+                pointY = scale === 1 ? 0 : cr.height / 2 - top - cy * scale;
+                img.style.transformOrigin = "0 0";
+                img.style.transform = `translate(${pointX}px, ${pointY}px) scale(${scale})`;
+            };
 
             container.addEventListener('wheel', (e) => {
                 e.preventDefault();
                 const img = container.querySelector('img');
                 if (!img) return;
-                
+                follow(img);
+
                 img.style.transformOrigin = "0 0";
                 img.style.transition = "transform 0.1s ease-out";
 
@@ -288,6 +400,8 @@ function setupInteractions() {
             
             // Panning
             container.addEventListener('mousedown', (e) => {
+                const img = container.querySelector('img');
+                if (img) follow(img);
                 isDragging = true;
                 startX = e.clientX - pointX;
                 startY = e.clientY - pointY;
@@ -308,15 +422,368 @@ function setupInteractions() {
         });
     };
 
+    // Editor hover: highlight the mask under the mouse and show its label.
+    // The server sends a map of which mask is drawn at each pixel (see editor.hover_data).
+    // Used by the editor and the labels page:
+    //   opts.select: hidden textbox for selections ("index,only|toggle|none")
+    //   opts.pick: a plain click on a mask selects it (else plain clicks go to the image)
+    //   opts.paint: hidden textbox for right clicks on a mask ("index")
+    //   opts.merge: hidden textbox for Shift+clicks on a mask ("index"), instead of add/remove
+    const setupHover = (imageSel, dataSel, opts) => {
+        const c = document.querySelector(imageSel);
+        const dataEl = document.querySelector(dataSel + ' .hover-data');
+        if (!c) return;
+
+        if (!c.dataset.hoverSetup) {
+            c.dataset.hoverSetup = "true";
+            c.style.position = 'relative';
+            const overlay = document.createElement('canvas');
+            overlay.style.cssText = 'position:absolute;pointer-events:none;z-index:10000;display:none;';
+            const label = document.createElement('div');
+            label.className = 'hover-label';
+            c.appendChild(overlay);
+            c.appendChild(label);
+            c._hover = { overlay, label, current: '', map: null };
+
+            // Dim everything except mask `idx` (1-based) and optionally ring a point (image pixels)
+            c._highlight = (idx, point) => {
+                const h = c._hover, img = c.querySelector('img');
+                if (!h.map || !img || !idx) return c._unhighlight();
+                // Follow the image, including zoom and pan
+                const r = img.getBoundingClientRect(), cr = c.getBoundingClientRect();
+                overlay.style.left = (r.left - cr.left) + 'px';
+                overlay.style.top = (r.top - cr.top) + 'px';
+                overlay.style.width = r.width + 'px';
+                overlay.style.height = r.height + 'px';
+                const key = idx + ':' + (point ? point.join(',') : '');
+                if (key !== h.current) {
+                    h.current = key;
+                    const ctx = overlay.getContext('2d');
+                    const out = ctx.createImageData(h.map.w, h.map.h);
+                    // Black at low opacity outside the mask; RGB stays 0
+                    for (let i = 0; i < h.map.owner.length; i++) {
+                        if (h.map.owner[i] !== idx) out.data[i * 4 + 3] = 90;
+                    }
+                    ctx.putImageData(out, 0, 0);
+                    if (point && img.naturalWidth) {
+                        ctx.beginPath();
+                        ctx.arc(point[0] * h.map.w / img.naturalWidth, point[1] * h.map.h / img.naturalHeight,
+                                Math.max(6, h.map.w / 70), 0, 2 * Math.PI);
+                        ctx.lineWidth = Math.max(2, h.map.w / 400);
+                        ctx.strokeStyle = '#ffeb3b';
+                        ctx.stroke();
+                    }
+                    label.textContent = h.labels[idx - 1] || '';
+                }
+                overlay.style.display = 'block';
+                label.style.display = 'block';
+                c._hover.shown = idx;
+            };
+            c._unhighlight = () => {
+                clearTimeout(c._hover.timer);
+                c._hover.wanted = 0;
+                overlay.style.display = 'none';
+                label.style.display = 'none';
+                c._hover.current = '';
+                c._hover.shown = 0;
+            };
+            // Mouse hover: a mask lights up only after the mouse rests on it for HOVER_DELAY ms,
+            // so sweeping across the image doesn't flicker. Leaving it hides it at once.
+            const HOVER_DELAY = 250;
+            const hoverTo = (idx) => {
+                const h = c._hover;
+                if (idx && idx === h.shown) return c._highlight(idx); // keep it aligned while zooming
+                if (idx === h.wanted) return; // already waiting for this one
+                if (h.shown) c._unhighlight();
+                clearTimeout(h.timer);
+                h.wanted = idx;
+                if (idx) h.timer = setTimeout(() => { if (h.wanted === idx) c._highlight(idx); }, HOVER_DELAY);
+            };
+
+            c.addEventListener('mouseleave', () => c._unhighlight());
+            c.addEventListener('wheel', () => c._unhighlight());
+            // The mask number drawn under the mouse: [x0, y0, x1, y1, 1-based mask index] or undefined
+            const badgeAt = (e) => {
+                const img = c.querySelector('img');
+                if (!img || !img.naturalWidth || !c._hover.badges) return undefined;
+                const r = img.getBoundingClientRect();
+                const x = (e.clientX - r.left) / r.width * img.naturalWidth;
+                const y = (e.clientY - r.top) / r.height * img.naturalHeight;
+                // Later numbers are drawn on top
+                return [...c._hover.badges].reverse().find(b => x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]);
+            };
+
+            c.addEventListener('mousemove', (e) => {
+                const h = c._hover, img = c.querySelector('img');
+                const badge = badgeAt(e);
+                c.style.cursor = badge ? 'pointer' : '';
+                if (!h.map || !img) return c._unhighlight();
+                hoverTo(badge ? badge[4] : ownerAt(e));
+            });
+
+            // The mask shown under the mouse (1-based index), 0 for none
+            const ownerAt = (e) => {
+                const h = c._hover, img = c.querySelector('img');
+                if (!h.map || !img) return 0;
+                const r = img.getBoundingClientRect();
+                const fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
+                if (fx < 0 || fx >= 1 || fy < 0 || fy >= 1) return 0;
+                return h.map.owner[Math.floor(fy * h.map.h) * h.map.w + Math.floor(fx * h.map.w)];
+            };
+
+            // Clicking a mask number selects that mask (Ctrl/Shift/Cmd: add or remove it),
+            // and Ctrl/Cmd+click on a mask adds or removes it, instead of refining.
+            // With opts.pick a plain click on a mask selects it, and one beside the masks clears.
+            // Capture phase, so the image never sees the click.
+            c.addEventListener('click', (e) => {
+                const badge = badgeAt(e);
+                const modifier = e.ctrlKey || e.metaKey;
+                if (!badge && !modifier && !opts.pick) return;
+                e.preventDefault();
+                e.stopPropagation();
+                const idx = badge ? badge[4] : ownerAt(e);
+                if (opts.merge && e.shiftKey && !modifier) {
+                    if (idx) sendToServer(opts.merge, `${idx}`);
+                    return;
+                }
+                const toggle = modifier || e.shiftKey;
+                if (idx) sendToServer(opts.select, `${idx},${toggle ? 'toggle' : (badge || opts.pick ? 'only' : 'toggle')}`);
+                else if (opts.pick && !toggle) sendToServer(opts.select, '0,none');
+            }, true);
+            c.addEventListener('contextmenu', (e) => {
+                const badge = badgeAt(e);
+                const idx = badge ? badge[4] : (opts.paint ? ownerAt(e) : 0);
+                if (!badge && !(opts.paint && idx)) return;
+                e.preventDefault();
+                e.stopPropagation();
+                if (opts.paint && idx) sendToServer(opts.paint, `${idx}`);
+            }, true);
+        }
+
+        c._hover.badges = dataEl ? JSON.parse(dataEl.dataset.badges || '[]') : [];
+        // Read the label texts on every update: renumbering or relabeling changes them
+        // while the mask map stays the same
+        const labelsJson = dataEl ? (dataEl.dataset.labels || '[]') : '[]';
+        if (labelsJson !== c._hover.labelsJson) {
+            c._hover.labelsJson = labelsJson;
+            c._hover.labels = JSON.parse(labelsJson);
+            c._hover.current = ''; // redraw the shown label
+        }
+
+        // Zoom to the mask the server asks for (arrow keys), once per request
+        const focus = dataEl ? dataEl.dataset.focus : '';
+        if (focus && focus !== c._hover.focus && c._zoomTo) {
+            c._hover.focus = focus;
+            const box = focus.split(',').slice(0, 4).map(Number);
+            const apply = () => { c._zoomTo(box); c._unhighlight(); };
+            // The new image may still be loading
+            setTimeout(() => {
+                const img = c.querySelector('img');
+                if (img && !img.complete) img.addEventListener('load', apply, { once: true });
+                else apply();
+            }, 0);
+        }
+
+        // Load a new map when the server sends one
+        const src = dataEl ? dataEl.dataset.map : '';
+        if (src === c._hover.src) return;
+        c._hover.src = src;
+        c._hover.map = null;
+        c._hover.current = '';
+        if (!src) return;
+        const im = new Image();
+        im.onload = () => {
+            if (c._hover.src !== src) return; // a newer map arrived meanwhile
+            const cv = document.createElement('canvas');
+            cv.width = im.width; cv.height = im.height;
+            const ctx = cv.getContext('2d');
+            ctx.drawImage(im, 0, 0);
+            const px = ctx.getImageData(0, 0, im.width, im.height).data;
+            const owner = new Uint16Array(im.width * im.height);
+            for (let i = 0; i < owner.length; i++) owner[i] = px[i * 4] + 256 * px[i * 4 + 1];
+            c._hover.overlay.width = im.width;
+            c._hover.overlay.height = im.height;
+            c._hover.map = { w: im.width, h: im.height, owner };
+        };
+        im.src = src;
+    };
+
+    // Send a value to the server through a hidden textbox (its .change event).
+    // The timestamp makes repeating the same action a new value.
+    const sendToServer = (id, value) => {
+        const box = document.querySelector(`#${id} textarea, #${id} input`);
+        if (!box) return;
+        box.value = `${value},${Date.now()}`;
+        box.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+
+    // Click history: hovering a row highlights its mask and point, its buttons edit the click
+    const setupHistory = () => {
+        const panel = document.querySelector('#click-history');
+        if (!panel) return;
+        // Show the newest clicks after each update
+        const list = panel.querySelector('.click-history');
+        if (list && !list.dataset.scrolled) {
+            list.dataset.scrolled = "true";
+            list.scrollTop = list.scrollHeight;
+        }
+        if (panel.dataset.historySetup) return;
+        panel.dataset.historySetup = "true";
+        const image = () => document.querySelector('#refine_image');
+        panel.addEventListener('mouseover', (e) => {
+            const row = e.target.closest('.ch-row'), c = image();
+            if (row && c && c._highlight) c._highlight(+row.dataset.owner, [+row.dataset.x, +row.dataset.y]);
+        });
+        panel.addEventListener('mouseleave', () => {
+            const c = image();
+            if (c && c._unhighlight) c._unhighlight();
+        });
+        panel.addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-action]');
+            if (!btn) return;
+            sendToServer('editor-history-action', `${btn.dataset.action},${btn.closest('.ch-row').dataset.index}`);
+        });
+    };
+
+    // Merge history (labels page): hovering a row highlights the merged mask
+    const setupMergeHistory = () => {
+        const panel = document.querySelector('#merge-history');
+        if (!panel) return;
+        const list = panel.querySelector('.click-history');
+        if (list && !list.dataset.scrolled) {
+            list.dataset.scrolled = "true";
+            list.scrollTop = list.scrollHeight;
+        }
+        if (panel.dataset.historySetup) return;
+        panel.dataset.historySetup = "true";
+        const image = () => document.querySelector('#label_image');
+        panel.addEventListener('mouseover', (e) => {
+            const row = e.target.closest('.ch-row'), c = image();
+            if (row && c && c._highlight && +row.dataset.owner) c._highlight(+row.dataset.owner);
+        });
+        panel.addEventListener('mouseleave', () => {
+            const c = image();
+            if (c && c._unhighlight) c._unhighlight();
+        });
+        panel.addEventListener('click', (e) => {
+            if (!e.target.closest('button[data-action="undo"]')) return;
+            const btn = document.querySelector('#labels-undo-merge-btn');
+            if (btn) btn.click();
+        });
+    };
+
+    // Label palette: a click sets the label of the selected masks
+    // Labels page: label buttons relabel the selection, class rows select their masks
+    const setupPalette = () => {
+        const panel = document.querySelector('#labels-palette');
+        if (panel && !panel.dataset.paletteSetup) {
+            panel.dataset.paletteSetup = "true";
+            panel.addEventListener('click', (e) => {
+                const chip = e.target.closest('.lp-chip');
+                if (chip) sendToServer('labels-set', chip.dataset.index);
+            });
+        }
+        const classes = document.querySelector('#labels-classes');
+        if (classes && !classes.dataset.classesSetup) {
+            classes.dataset.classesSetup = "true";
+            classes.addEventListener('click', (e) => {
+                const row = e.target.closest('tr[data-index]');
+                if (row && +row.dataset.index >= 0) sendToServer('labels-class', row.dataset.index);
+            });
+        }
+    };
+
+    // Editor right click: refine with the opposite of the click mode.
+    // Gradio only reports left clicks, so the point goes to the server through a hidden textbox.
+    const setupRightClick = () => {
+        const c = document.querySelector('#refine_image');
+        const box = document.querySelector('#editor-right-click textarea, #editor-right-click input');
+        if (!c || !box || c.dataset.rightClickSetup) return;
+        c.dataset.rightClickSetup = "true";
+        c.addEventListener('contextmenu', (e) => {
+            const img = c.querySelector('img');
+            if (!img || !img.naturalWidth) return;
+            const r = img.getBoundingClientRect();
+            const fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
+            if (fx < 0 || fx >= 1 || fy < 0 || fy >= 1) return;
+            e.preventDefault();
+            sendToServer('editor-right-click', `${Math.floor(fx * img.naturalWidth)},${Math.floor(fy * img.naturalHeight)}`);
+        });
+    };
+
+    // Shortcuts, unless typing in a text field:
+    //   Ctrl+Z (Cmd+Z): the visible undo button ("Undo Click", or "Undo Merge" on the labels page)
+    //   Delete: delete the selected masks, editor or labels page (asks for confirmation)
+    //   Left / Right: select the previous / next mask (editor, labels page) and zoom to it
+    //   1-9 (labels page): set the label of the selected masks (one selected: then move to the next)
+    //   M (labels page): merge the selected masks into one instance
+    if (!window.__editorShortcuts) {
+        window.__editorShortcuts = true;
+        const visible = (selector) => [...document.querySelectorAll(selector)].find(b => b.offsetParent !== null);
+        // Typing in a field (checkboxes, radios and buttons don't count)
+        const typing = (t) => t && (t.isContentEditable || ['TEXTAREA', 'SELECT'].includes(t.tagName) ||
+            (t.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit'].includes(t.type)));
+        // Capture phase, so focused tabs or radios don't use the arrows first
+        window.addEventListener('keydown', (e) => {
+            if (typing(e.target) || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+            const labels = visible('#label_image');
+            if (!labels && !visible('#refine_image')) return;
+            // 1-9 on the labels page: set the selected masks to that label
+            if (labels && e.key.toLowerCase() === 'm') {
+                e.preventDefault();
+                e.stopPropagation();
+                const btn = visible('#labels-merge-btn');
+                if (btn && !e.repeat) btn.click();
+                return;
+            }
+            if (labels && /^[1-9]$/.test(e.key)) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (!e.repeat) sendToServer('labels-set', `${+e.key - 1}`);
+                return;
+            }
+            if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+            e.preventDefault();
+            // One step per press: held-key repeats would race the server's selection update
+            if (e.repeat) return;
+            e.stopPropagation();
+            sendToServer(labels ? 'labels-select' : 'editor-number-click', `0,${e.key === 'ArrowRight' ? 'next' : 'prev'}`);
+        }, true);
+        document.addEventListener('keydown', (e) => {
+            if (typing(e.target)) return;
+            let btn = null;
+            if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
+                btn = visible('.undo-click-btn');
+            } else if (e.key === 'Delete' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                btn = visible('#delete-selected-btn') || visible('#labels-delete-btn');
+            }
+            if (!btn) return;
+            e.preventDefault();
+            btn.click();
+        });
+    }
+
     // Observer
     const observer = new MutationObserver(() => {
         setupCrosshair();
         setupZoom();
+        setupHover('#refine_image', '#editor-hover-data', { select: 'editor-number-click' });
+        setupHover('#label_image', '#labels-hover-data', { select: 'labels-select', pick: true, paint: 'labels-paint', merge: 'labels-merge' });
+        setupRightClick();
+        setupHistory();
+        setupMergeHistory();
+        setupPalette();
     });
     observer.observe(document.body, { childList: true, subtree: true });
     
     setupCrosshair();
     setupZoom();
+    setupHover('#refine_image', '#editor-hover-data', { select: 'editor-number-click' });
+    setupHover('#label_image', '#labels-hover-data', { select: 'labels-select', pick: true, paint: 'labels-paint', merge: 'labels-merge' });
+    setupRightClick();
+    setupHistory();
+    setupMergeHistory();
+    setupPalette();
 }
 """
 
@@ -327,14 +794,12 @@ with gr.Blocks() as demo:
     # State Variables
     st_boxes = gr.State([])
     st_labels = gr.State([])
-    st_candidates = gr.State([])
-    st_selected_indices = gr.State(set()) # Track selected indices
-    st_current_image = gr.State(None)
     st_selected_box_index = gr.State(None) # Track selected box for deletion
     
     st_clean_input_image = gr.State(None) # Store original uploaded image
     st_pending_point = gr.State(None) # Store first point of box click
     st_crop_box = gr.State(None) # Store crop box [x1, y1, x2, y2]
+    st_points = gr.State([]) # Point prompts [x, y, label, class_name]
     
     # Hidden status box for messages
     status_box = gr.Textbox(visible=False)
@@ -406,18 +871,48 @@ with gr.Blocks() as demo:
                     prev_btn = gr.Button("Previous", size="sm", scale=0)
                     nav_status = gr.Textbox(label="Status", show_label=False, value="0/0", interactive=False, scale=1, elem_classes="nav-status")
                     next_btn = gr.Button("Next", size="sm", scale=0)
+                    prune_btn = gr.Button("🗑 Prune Image", size="sm", variant="stop", scale=0, min_width=0,
+                                          elem_id="prune-image-btn")
 
                 # Prompt Row (Full Width)
                 with gr.Row():
-                    txt_prompt = gr.Dropdown(label="Text Prompt", choices=[], allow_custom_value=True, show_label=True, scale=4)
+                    txt_prompt = gr.Dropdown(label=f"Text Prompt ({TEXT_MODEL_LABEL})", choices=[], allow_custom_value=True, show_label=True, scale=4)
                     txt_class_name = gr.Dropdown(label="Class Name Override", choices=[], allow_custom_value=True, show_label=True, scale=2)
+                    # Use the text prompt instead of the preset on this image only;
+                    # moving to another image turns it off and the preset applies again
+                    once_cb = gr.Checkbox(label="Only this time", value=False, scale=0, min_width=120,
+                                          elem_id="prompt-once")
                     run_btn = gr.Button("Run Inference", variant="primary", scale=1)
+
+                # Presets (Full Width)
+                preset_dropdown = gr.Dropdown(
+                    label="Preset (runs all of its prompts at once, replaces the Text Prompt)",
+                    choices=[("None", "")],
+                    value="",
+                    interactive=True
+                )
+                with gr.Accordion("Edit Presets", open=False):
+                    preset_name_input = gr.Textbox(label="Preset Name", placeholder="Enter a name for the preset")
+                    preset_table = gr.Dataframe(
+                        headers=["Prompt", "Class Name (empty = same as prompt)"],
+                        datatype=["str", "str"],
+                        column_count=2,
+                        type="array",
+                        value=presets.items_to_rows([]),
+                        interactive=True,
+                        label="Prompts",
+                        wrap=True,
+                        column_widths=["50%", "50%"]
+                    )
+                    with gr.Row():
+                        save_preset_btn = gr.Button("Save Preset", variant="primary", size="sm")
+                        delete_preset_btn = gr.Button("Delete Preset", variant="stop", size="sm")
 
                 with gr.Row():
                     # Left Column: Image
                     with gr.Column(scale=3):
                         img_input = gr.Image(
-                            label="Current Image (Click 2 Points for Box)", 
+                            label="Current Image (Click 2 Corners for a Box, 1 Click for a Point)", 
                             type="pil", 
                             interactive=True,
                             elem_id="input_image",
@@ -429,8 +924,12 @@ with gr.Blocks() as demo:
                         # Box Controls (Top Right)
                         with gr.Group():
                             # gr.Markdown("### Box Controls") # Removed header
-                            click_effect = gr.Radio(["Crop Initial Image", "Include Area", "Exclude Area"], value="Include Area", label="Click Effect")
-                            undo_click_btn = gr.Button("Undo Last Click", variant="secondary", size="sm")
+                            click_effect = gr.Radio(["Crop Initial Image", "Include Area", "Exclude Area", *POINT_EFFECTS], value="Include Area", label="Click Effect")
+                            point_label = gr.Dropdown(
+                                label="Point Label (class of the next points)",
+                                choices=[], value="", allow_custom_value=True, interactive=True, visible=False
+                            )
+                            undo_click_btn = gr.Button("Undo Click", variant="secondary", size="sm", elem_classes="undo-click-btn")
                         
                         # Crop List
                         crop_list_display = gr.Dataframe(
@@ -457,89 +956,170 @@ with gr.Blocks() as demo:
                         )
                         delete_box_btn = gr.Button("Delete Checked Boxes", variant="stop", size="sm")
 
-            # --- SCREEN 2: RESULTS ---
-            with gr.TabItem("Results", id=2) as result_screen:
-                with gr.Row():
-                    gr.Markdown("### Select relevant objects")
-                    result_img_counter = gr.Markdown("Image 0/0", elem_id="result-img-counter")
-
-                with gr.Row():
-                    with gr.Column(scale=3):
-                        # Preview Image with ALL masks
-                        preview_image = gr.Image(
-                            label="Selected Candidates Preview", 
-                            type="pil", 
-                            interactive=False,
-                            elem_classes="zoom-image"
-                        )
-                        
-                    with gr.Column(scale=1):
-                        # Checkbox List of candidates
-                        results_list = gr.CheckboxGroup(
-                            label="Candidates",
-                            choices=[],
-                            value=[],
-                            interactive=True,
-                            elem_classes="candidate-list"
-                        )
-                        
-                        with gr.Row():
-                            select_all_btn = gr.Button("Select All", size="sm", variant="secondary")
-                            deselect_all_btn = gr.Button("Deselect All", size="sm", variant="secondary")
-                            
-                        with gr.Row():
-                            confirm_btn = gr.Button("Add Selected to Store", variant="primary")
-                        
-                        with gr.Row():
-                            add_more_btn = gr.Button("Add Selected & Generate More", variant="secondary")
-
             # --- SCREEN 3: EDITOR ---
             with gr.TabItem("Editor", id=3) as editor_screen:
-                with gr.Row():
-                    gr.Markdown("### Refine individual objects")
+                with gr.Row(elem_id="editor-header"):
+                    gr.Markdown("### Pick and refine masks")
+                    refresh_editor_btn = gr.Button("🔄", elem_id="refresh-editor-btn", size="sm", scale=0, min_width=0)
                     editor_img_counter = gr.Markdown("Image 0/0", elem_id="editor-img-counter")
-                    refresh_editor_btn = gr.Button("🔄 Refresh", size="sm", scale=0)
-                
+                    with gr.Row(elem_id="editor-header-actions"):
+                        generate_more_btn = gr.Button("Generate More", size="sm", variant="secondary", scale=0, min_width=0)
+                        refine_masks_btn = gr.Button("✨ Refine Masks", size="sm", variant="secondary", min_width=0,
+                                                     elem_id="refine-masks-btn")
+                        finish_save_btn = gr.Button("Finish (Save)", size="sm", variant="secondary", scale=0, min_width=0)
+                        finish_img_btn = gr.Button("Finish & Next ▶", size="sm", variant="primary", scale=0, min_width=0)
+
                 with gr.Row():
                     with gr.Column(scale=3):
-                        # Main interactive image for refinement
                         refine_image = gr.Image(
-                            label="Click to Refine",
+                            label="Left click: click mode, right click: the other",
                             type="pil",
                             interactive=False,
-                            elem_classes="zoom-image"
+                            elem_id="refine_image",
+                            elem_classes="zoom-image",
+                            # JPEG encodes ~50x faster than the default WebP for every update
+                            format="jpeg"
                         )
-                        
-                        # Export moved to separate tab
+                        # Mask map for the hover highlight (hidden, read by the page script)
+                        hover_data = gr.HTML(elem_id="editor-hover-data")
+                        # Written by the page script as "...,timestamp" (hidden)
+                        right_click_data = gr.Textbox(elem_id="editor-right-click", container=False, show_label=False)
+                        history_action = gr.Textbox(elem_id="editor-history-action", container=False, show_label=False)
+                        number_click = gr.Textbox(elem_id="editor-number-click", container=False, show_label=False)
+                        # The answer to a confirmation popup, filled in by the button's js (hidden)
+                        confirmed = gr.Textbox(elem_id="editor-confirmed", container=False, show_label=False)
+                        # Class counts and area ranking, folded away until wanted
+                        with gr.Accordion("Stats: masks per class, area ranking", open=False, elem_id="stats-accordion"):
+                            stats = gr.HTML(elem_id="mask-stats")
 
-                    with gr.Column(scale=1):
-                        gr.Markdown("")
-                        
-                        with gr.Row():
-                            object_list = gr.Radio(
-                                label="Select Object",
+                    with gr.Column(scale=1, elem_id="editor-side"):
+                        with gr.Row(elem_id="click-mode-row", equal_height=True):
+                            click_mode = gr.Radio([("+ Include", "Include (Green)"), ("− Exclude", "Exclude (Red)")], value="Include (Green)", show_label=False, container=False, interactive=True, elem_id="click-mode", elem_classes="horizontal-radio", scale=1)
+                            undo_btn = gr.Button("Undo Click", variant="secondary", size="sm", scale=0, min_width=0,
+                                                 elem_id="editor-undo-btn", elem_classes="undo-click-btn")
+
+                        with gr.Group(elem_id="mask-panel"):
+                            gr.Markdown("Masks", elem_classes="panel-title")
+                            with gr.Row():
+                                select_all_btn = gr.Button("Select All", size="sm", variant="secondary", min_width=0)
+                                deselect_all_btn = gr.Button("Deselect All", size="sm", variant="secondary", min_width=0)
+                            with gr.Row():
+                                delete_btn = gr.Button("Delete Selected", size="sm", variant="stop", min_width=0, elem_id="delete-selected-btn")
+                                revert_btn = gr.Button("Revert Selected", size="sm", variant="secondary", min_width=0)
+                            # The selected masks are SAM3 exemplars: find more of the same on this image
+                            with gr.Row(equal_height=True):
+                                find_similar_btn = gr.Button("🔍 Find Similar", size="sm", variant="secondary",
+                                                             min_width=0, elem_id="find-similar-btn")
+                                find_similar_neg = gr.Checkbox(label="Deleted = not this", value=True,
+                                                               container=False, min_width=0,
+                                                               elem_id="find-similar-neg")
+                            mask_list = gr.CheckboxGroup(
                                 choices=[],
+                                value=[],
+                                interactive=True,
+                                show_label=False,
+                                container=False,
+                                elem_id="mask-list"
+                            )
+                            gr.Markdown("Select by classes", elem_classes="panel-title")
+                            # Ticking a class adds its masks to the selection, unticking removes them
+                            class_select = gr.CheckboxGroup(choices=[], value=[], interactive=True, show_label=False,
+                                                            container=False, elem_id="class-select")
+                            with gr.Row(elem_classes="mask-tool-row", equal_height=True):
+                                score_slider = gr.Slider(0, 1, value=0.5, step=0.05, label="Score ≤",
+                                                         scale=3, min_width=0)
+                                select_score_btn = gr.Button("Select", size="sm", variant="secondary",
+                                                             scale=1, min_width=0)
+                            with gr.Row(elem_classes="mask-tool-row", equal_height=True):
+                                iou_slider = gr.Slider(0.3, 1, value=0.8, step=0.05, label="Duplicate IoU ≥",
+                                                       scale=3, min_width=0)
+                                select_dupes_btn = gr.Button("Select dupes", size="sm", variant="secondary",
+                                                             scale=1, min_width=0)
+                            # Moving the slider shows a sample square of that size and the bits that would go
+                            with gr.Row(elem_classes="mask-tool-row", equal_height=True):
+                                small_slider = gr.Slider(0, 5000, value=0, step=5, label="Small bits < px",
+                                                         scale=3, min_width=0, elem_id="small-bits-slider")
+                                remove_small_btn = gr.Button("Remove", size="sm", variant="secondary",
+                                                             scale=1, min_width=0, elem_id="remove-small-btn")
+
+                        with gr.Group(elem_id="history-panel"):
+                            gr.Markdown("Click history", elem_classes="panel-title")
+                            history = gr.HTML(elem_id="click-history")
+
+                        with gr.Accordion("Deleted (0)", open=False) as deleted_accordion:
+                            deleted_list = gr.CheckboxGroup(
+                                label="Deleted masks",
+                                choices=[],
+                                value=[],
                                 interactive=True,
                                 elem_classes="scrollable-radio"
                             )
-                        
-                        with gr.Row():
-                            # revert_btn = gr.Button("Revert", size="sm", variant="secondary") # Moved below
-                            delete_btn = gr.Button("Delete", size="sm", variant="stop")      
-                        
-                        gr.Markdown("")
-                        with gr.Row():
-                            click_mode = gr.Radio(["Include (Green)", "Exclude (Red)"], value="Include (Green)", label="Click Mode", interactive=True, elem_classes="horizontal-radio", scale=2)
-                            undo_btn = gr.Button("Undo Last Click", variant="secondary", size="sm", scale=1)
-                        
-                        revert_btn = gr.Button("Revert Object", size="sm", variant="secondary")
-
-                        gr.Markdown("")
-                        with gr.Row():
-                            finish_img_btn = gr.Button("Finish & Next Image", variant="primary")
-                            finish_save_btn = gr.Button("Finish (Save)", variant="secondary")
+                            restore_btn = gr.Button("Restore Checked", size="sm", variant="secondary")
+                            renumber_btn = gr.Button("Renumber Masks (empties Deleted)", size="sm", variant="secondary")
 
             # --- SCREEN 4: EXPORT ---
+            with gr.TabItem("Labels", id=5) as labels_screen:
+                with gr.Row(elem_id="labels-header"):
+                    gr.Markdown("### Fix labels")
+                    labels_prev_btn = gr.Button("◀", size="sm", variant="secondary", min_width=0)
+                    labels_counter = gr.Markdown("Image 0/0")
+                    labels_next_btn = gr.Button("▶", size="sm", variant="secondary", min_width=0)
+                    with gr.Row(elem_id="labels-header-actions"):
+                        labels_generate_more_btn = gr.Button("Generate More", size="sm", variant="secondary", scale=0, min_width=0)
+                        labels_refine_btn = gr.Button("✨ Refine Masks", size="sm", variant="secondary", scale=0, min_width=0,
+                                                      elem_id="labels-refine-masks-btn")
+                        labels_finish_save_btn = gr.Button("Finish (Save)", size="sm", variant="secondary", scale=0, min_width=0)
+                        labels_finish_img_btn = gr.Button("Finish & Next ▶", size="sm", variant="primary", scale=0, min_width=0)
+                with gr.Row():
+                    with gr.Column(scale=3):
+                        label_image = gr.Image(
+                            label="Click: select, Ctrl+click: add, Shift+click: merge into selected, right click: paint, ← →: step",
+                            type="pil",
+                            interactive=False,
+                            elem_id="label_image",
+                            elem_classes="zoom-image",
+                            format="jpeg"
+                        )
+                        # Mask map for hover and clicks, and the page script's messages (hidden)
+                        labels_hover = gr.HTML(elem_id="labels-hover-data")
+                        labels_select = gr.Textbox(elem_id="labels-select", container=False, show_label=False)
+                        labels_set = gr.Textbox(elem_id="labels-set", container=False, show_label=False)
+                        labels_paint = gr.Textbox(elem_id="labels-paint", container=False, show_label=False)
+                        labels_class = gr.Textbox(elem_id="labels-class", container=False, show_label=False)
+                        labels_merge = gr.Textbox(elem_id="labels-merge", container=False, show_label=False)
+                    with gr.Column(scale=1, elem_id="labels-side"):
+                        with gr.Group():
+                            gr.Markdown("Set label (keys 1–9)", elem_classes="panel-title")
+                            labels_palette = gr.HTML(elem_id="labels-palette")
+                            with gr.Row(equal_height=True):
+                                labels_name = gr.Dropdown(choices=[], value=None, allow_custom_value=True,
+                                                          show_label=False, container=False, scale=3,
+                                                          min_width=0, elem_id="labels-name")
+                                labels_set_btn = gr.Button("Set", size="sm", variant="secondary",
+                                                           scale=1, min_width=0)
+                        with gr.Group():
+                            gr.Markdown("On this image (click to select)", elem_classes="panel-title")
+                            labels_classes = gr.HTML(elem_id="labels-classes")
+                        with gr.Group():
+                            gr.Markdown("Masks", elem_classes="panel-title")
+                            with gr.Row():
+                                labels_all_btn = gr.Button("Select All", size="sm", variant="secondary", min_width=0)
+                                labels_none_btn = gr.Button("Deselect All", size="sm", variant="secondary", min_width=0)
+                                labels_merge_btn = gr.Button("Merge (M)", size="sm", variant="secondary", min_width=0,
+                                                             elem_id="labels-merge-btn")
+                                labels_delete_btn = gr.Button("Delete (Del)", size="sm", variant="stop", min_width=0,
+                                                              elem_id="labels-delete-btn")
+                            labels_mask_list = gr.CheckboxGroup(choices=[], value=[], interactive=True,
+                                                                show_label=False, container=False,
+                                                                elem_id="labels-mask-list")
+                        with gr.Group(elem_id="merge-history-panel"):
+                            with gr.Row(equal_height=True):
+                                gr.Markdown("Merge history", elem_classes="panel-title")
+                                labels_undo_merge_btn = gr.Button("Undo Merge", size="sm", variant="secondary",
+                                                                  scale=0, min_width=0, elem_id="labels-undo-merge-btn",
+                                                                  elem_classes="undo-click-btn")
+                            labels_merge_history = gr.HTML(elem_id="merge-history")
+
             with gr.TabItem("Export", id=4) as export_screen:              
                 gr.Markdown("### Export data")
                 with gr.Row():
@@ -547,10 +1127,29 @@ with gr.Blocks() as demo:
                         # Project State Display
                         export_status_display = gr.JSON(label="Ready for Export", value={})
                         
+                        gr.Markdown("### Labels\nEdit **Export Label** to rename a class. Classes with the same label are exported as one.")
+                        label_table = gr.Dataframe(
+                            headers=["Class (from prompts)", "Objects", "Export Label"],
+                            datatype=["str", "number", "str"],
+                            column_count=3,
+                            type="array",
+                            static_columns=[0, 1],
+                            interactive=True,
+                            label="Export Labels",
+                            wrap=True
+                        )
+
                         with gr.Row():
                             txt_output_dir = gr.Textbox(label="Output Folder", value="output", scale=3)
                             export_type = gr.Dropdown(label="Export Type", choices=["YOLO", "COCO (Not supported yet)"], value="YOLO", scale=1)
-                        
+
+                        with gr.Row(equal_height=True):
+                            export_formats = gr.CheckboxGroup(
+                                label="Export (with both, each goes to its own folder: mask/, bbox/)",
+                                choices=EXPORT_FORMAT_CHOICES, value=["mask"], interactive=True, scale=3
+                            )
+                            export_all = gr.Checkbox(label="Select All", value=False, scale=1, min_width=120)
+
                         gr.Markdown("⚠️ **Warning:** Exporting will delete the current contents in the output directory before saving.")
                         
                         with gr.Row():
@@ -562,87 +1161,14 @@ with gr.Blocks() as demo:
                             
                         export_status = gr.Textbox(label="Export Status", interactive=False, elem_id="export-status", lines=5)
 
-    # --- Helper Functions for Editor ---
-    
-    def init_editor(selected_obj_id=None):
-        """Initialize editor screen with current image and objects."""
-        base_img = controller.current_image
-        if base_img is None: return None, gr.update(choices=[])
-        
-        # Create choices for Radio
-        choices = []
-        for obj_id, obj in controller.store.objects.items():
-            # Limit ID display to first 4 chars
-            display_id = obj_id[:4]
-            choices.append((f"{obj.class_name} ({display_id})", obj_id))
-            
-        # Determine selection
-        if selected_obj_id is None and choices:
-            selected_obj_id = choices[0][1]
-        elif selected_obj_id and selected_obj_id not in [c[1] for c in choices]:
-             selected_obj_id = choices[0][1] if choices else None
-
-        # Create overlay
-        overlay_img = base_img.copy()
-        
-        draw = ImageDraw.Draw(overlay_img)
-        # Load font
-        try:
-            font = ImageFont.truetype("arial.ttf", 20)
-        except:
-            font = ImageFont.load_default()
-
-        if selected_obj_id and selected_obj_id in controller.store.objects:
-            # Show ONLY selected object (as per original logic)
-            
-            obj = controller.store.objects[selected_obj_id]
-            mask = obj.binary_mask
-            overlay_img = apply_mask_overlay(base_img, np.array([mask]), opacity=0.6)
-            
-            # Draw Points
-            draw = ImageDraw.Draw(overlay_img)
-            radius = 5
-            for pt, lbl in zip(obj.input_points, obj.input_labels):
-                color = "#00FF00" if lbl == 1 else "#FF0000"
-                x, y = pt
-                draw.ellipse((x-radius, y-radius, x+radius, y+radius), fill=color, outline="white")
-                
-            # Draw ID
-            bbox = get_bbox_from_mask(mask)
-            if bbox:
-                x, y = bbox[0], bbox[1]
-                draw.text((x, y - 20), selected_obj_id[:5], fill="white", font=font, stroke_width=2, stroke_fill="black")
-        
-        return overlay_img, gr.update(choices=choices, value=selected_obj_id)
-
-    def on_image_click(img, evt: gr.SelectData, obj_id, mode):
-        """Handle click on image to refine object."""
-        if not obj_id: raise gr.Error("Please select an object to refine first.")
-        
-        point = [evt.index[0], evt.index[1]]
-        label = 1 if "Include" in mode else 0
-        
-        # Call controller
-        controller.refine_object(obj_id, point, label)
-        
-        # Re-render overlay
-        return init_editor(obj_id)[0]
-
-    def on_undo(obj_id):
-        if not obj_id: return gr.update()
-        controller.undo_last_point(obj_id)
-        return init_editor(obj_id)[0]
-
-    def on_delete(obj_id):
-        if not obj_id: return gr.update(), gr.update()
-        controller.remove_object(obj_id)
-        
-        # Auto-save
-        controller.auto_save()
-        
-        # Refresh everything
-        img, radio = init_editor(None)
-        return img, radio
+    # Every editor handler returns these, in this order (see editor.view)
+    editor_outputs = [refine_image, hover_data, history, stats, mask_list, deleted_list, deleted_accordion, editor_img_counter,
+                      class_select]
+    # Handlers that only redraw the image.
+    # Editor and labels updates take a fraction of a second, so they show no loading overlay
+    # (show_progress="hidden"); refine clicks run SAM and show a small timer ("minimal").
+    render_outputs = [refine_image, hover_data, history, stats]
+    assert len(render_outputs) == editor.RENDER_LEN and len(editor_outputs) == editor.VIEW_LEN
 
     # --- Event Wiring ---
     
@@ -706,7 +1232,7 @@ with gr.Blocks() as demo:
         return sorted(files)
 
     def on_load_project(filename):
-        if not filename: return "No project selected.", gr.update(), gr.update(), None, [], [], None, "0/0", None, gr.update(), gr.update(), {}, gr.update(), gr.update()
+        if not filename: return "No project selected.", gr.update(), gr.update(), None, [], [], None, "0/0", None, gr.update(), gr.update(), {}, gr.update(), gr.update(), []
         
         file_path = f"saved_projects/{filename}"
         success, msg = controller.load_project(file_path)
@@ -714,7 +1240,7 @@ with gr.Blocks() as demo:
         if success:
             # Update UI state
             img = controller.current_image
-            status = f"Image {controller.project.current_index + 1}/{len(controller.project.playlist)}"
+            status = editor.image_counter()
             return (
                 msg,
                 gr.update(selected=1), # Go to Input
@@ -722,14 +1248,15 @@ with gr.Blocks() as demo:
                 img, [], [], None, status, None, gr.update(value=[]), gr.update(value="Crop Initial Image"),
                 get_export_status(),
                 gr.update(choices=controller.project.prompt_history),
-                gr.update(choices=controller.project.class_name_history)
+                gr.update(choices=controller.project.class_name_history),
+                []
             )
-        return msg, gr.update(), gr.update(), None, [], [], None, "0/0", None, gr.update(), gr.update(), {}, gr.update(), gr.update()
+        return msg, gr.update(), gr.update(), None, [], [], None, "0/0", None, gr.update(), gr.update(), {}, gr.update(), gr.update(), []
 
     load_project_btn.click(
         fn=on_load_project,
         inputs=[project_dropdown],
-        outputs=[project_status, tabs, img_input, st_clean_input_image, st_boxes, st_labels, st_pending_point, nav_status, st_crop_box, crop_list_display, click_effect, export_status_display, txt_prompt, txt_class_name]
+        outputs=[project_status, tabs, img_input, st_clean_input_image, st_boxes, st_labels, st_pending_point, nav_status, st_crop_box, crop_list_display, click_effect, export_status_display, txt_prompt, txt_class_name, st_points]
     )
     
     refresh_projects_btn.click(
@@ -875,7 +1402,7 @@ with gr.Blocks() as demo:
         if img is None:
              raise gr.Error("Failed to load first image.")
              
-        status = f"Image {controller.project.current_index + 1}/{len(controller.project.playlist)}"
+        status = editor.image_counter()
         
         return (
             gr.update(selected=1), # Switch to Input Tab
@@ -887,150 +1414,222 @@ with gr.Blocks() as demo:
             status, # nav_status
             None, # st_crop_box
             gr.update(value=[]), # crop_list_display
-            gr.update(value="Crop Initial Image") # click_effect
+            gr.update(value="Crop Initial Image"), # click_effect
+            [] # st_points
         )
 
     start_btn.click(
         fn=start_session,
         inputs=[new_project_name],
-        outputs=[tabs, img_input, st_clean_input_image, st_boxes, st_labels, st_pending_point, nav_status, st_crop_box, crop_list_display, click_effect]
+        outputs=[tabs, img_input, st_clean_input_image, st_boxes, st_labels, st_pending_point, nav_status, st_crop_box, crop_list_display, click_effect, st_points]
     )
     
     # Navigation
     def on_nav_prev():
         img = controller.prev_image()
-        status = f"Image {controller.project.current_index + 1}/{len(controller.project.playlist)}" if img else "0/0"
-        return img, img, [], [], None, status
+        status = editor.image_counter() if img else "0/0"
+        return img, img, [], [], None, status, []
 
     def on_nav_next():
         img = controller.next_image()
-        status = f"Image {controller.project.current_index + 1}/{len(controller.project.playlist)}" if img else "0/0"
-        return img, img, [], [], None, status
+        status = editor.image_counter() if img else "0/0"
+        return img, img, [], [], None, status, []
+
+    def on_prune_image(answer):
+        """Remove the current image from the project (not from disk)."""
+        if answer != "yes" or not controller.current_image_path:
+            return tuple(gr.skip() for _ in range(7))
+        name = os.path.basename(controller.current_image_path)
+        img = controller.prune_current_image()
+        controller.auto_save()
+        gr.Info(f"Removed {name} from the project.")
+        status = editor.image_counter() if img else "0/0"
+        return gr.update(value=img), img, [], [], None, status, []
+
+    prune_btn.click(
+        fn=on_prune_image, inputs=[confirmed],
+        outputs=[img_input, st_clean_input_image, st_boxes, st_labels, st_pending_point, nav_status, st_points],
+        js="(_) => confirm('Remove this image and its masks from the project?\\nThe file itself is not deleted.') ? 'yes' : 'no'")
 
     prev_btn.click(
         fn=on_nav_prev,
-        outputs=[img_input, st_clean_input_image, st_boxes, st_labels, st_pending_point, nav_status]
+        outputs=[img_input, st_clean_input_image, st_boxes, st_labels, st_pending_point, nav_status, st_points]
     )
     
     next_btn.click(
         fn=on_nav_next,
-        outputs=[img_input, st_clean_input_image, st_boxes, st_labels, st_pending_point, nav_status]
+        outputs=[img_input, st_clean_input_image, st_boxes, st_labels, st_pending_point, nav_status, st_points]
     )
     
     # 2. Click on Image (Add Box)
     img_input.select(
         fn=on_input_image_select,
-        inputs=[st_pending_point, st_boxes, st_labels, click_effect, st_clean_input_image, st_crop_box],
-        outputs=[img_input, st_pending_point, st_boxes, st_labels, box_list_display, st_crop_box, crop_list_display]
+        inputs=[st_pending_point, st_boxes, st_labels, click_effect, st_clean_input_image, st_crop_box, st_points, point_label],
+        outputs=[img_input, st_pending_point, st_boxes, st_labels, box_list_display, st_crop_box, crop_list_display, st_points]
     )
     
     # 2b. Undo Click
     undo_click_btn.click(
         fn=undo_last_click,
-        inputs=[st_pending_point, st_boxes, st_labels, st_clean_input_image, st_crop_box],
-        outputs=[img_input, st_pending_point, st_boxes, st_labels, box_list_display, st_crop_box, crop_list_display]
+        inputs=[st_pending_point, st_boxes, st_labels, st_clean_input_image, st_crop_box, st_points, click_effect],
+        outputs=[img_input, st_pending_point, st_boxes, st_labels, box_list_display, st_crop_box, crop_list_display, st_points]
     )
     
     # 3. Dataframe Edits
     box_list_display.change(
         fn=on_dataframe_change,
-        inputs=[box_list_display, st_clean_input_image, st_crop_box],
+        inputs=[box_list_display, st_clean_input_image, st_crop_box, st_points],
         outputs=[img_input, st_boxes, st_labels]
     )
 
     crop_list_display.change(
         fn=on_crop_dataframe_change,
-        inputs=[crop_list_display, st_clean_input_image, st_boxes, st_labels],
+        inputs=[crop_list_display, st_clean_input_image, st_boxes, st_labels, st_points],
         outputs=[img_input, st_crop_box]
     )
     
     # 3b. Delete Checked
     delete_box_btn.click(
         fn=delete_checked_boxes,
-        inputs=[box_list_display, st_clean_input_image, st_crop_box],
+        inputs=[box_list_display, st_clean_input_image, st_crop_box, st_points],
         outputs=[st_boxes, st_labels, box_list_display, img_input]
     )
     
     # 4. Run Inference (Button + Enter)
-    run_inference_fn = lambda img, txt, boxes, labels, cls_name, crop: run_inference_step1(img, txt, boxes, labels, cls_name, crop)
+    run_inference_fn = run_inference_step1
     
-    def start_inference(img, prompt, boxes):
+    def start_inference(img, prompt, boxes, preset, points, once=False):
+        if once: preset = ""  # The text prompt replaces the preset on this image
         if img is None:
              raise gr.Error("Please upload an image.")
-        if not prompt and not boxes:
-             raise gr.Error("Please enter a text prompt or add box prompts.")
+        if not prompt and not boxes and not preset and not points:
+             raise gr.Error("Please enter a text prompt, add boxes or points, or select a preset.")
         return gr.update(value="Running Inference...", interactive=False)
+
+    # Presets
+    def preset_choices():
+        return [("None", "")] + [(name, name) for name in presets.load_presets()]
+
+    def on_preset_change(name, once=False):
+        """Show the selected preset in the editor. The text prompt is only used without a preset."""
+        try:
+            items = presets.get_preset(name) if name else []
+        except ValueError as e:
+            raise gr.Error(str(e))
+        return (
+            name,
+            presets.items_to_rows(items),
+            gr.update(interactive=once or not name),
+            gr.update(interactive=once or not name),
+            gr.update(choices=[i.label for i in items], value=items[0].label if items else "")
+        )
+
+    def on_save_preset(name, rows):
+        try:
+            saved_name = presets.save_preset(name, presets.rows_to_items(rows))
+        except ValueError as e:
+            raise gr.Error(str(e))
+        gr.Info(f"Preset '{saved_name}' saved.")
+        return gr.update(choices=preset_choices(), value=saved_name)
+
+    def on_delete_preset(name):
+        if not name: raise gr.Error("Please select a preset to delete.")
+        try:
+            presets.delete_preset(name)
+        except ValueError as e:
+            raise gr.Error(str(e))
+        gr.Info(f"Preset '{name}' deleted.")
+        return gr.update(choices=preset_choices(), value="")
+
+    def on_once_change(once, preset):
+        """The prompt fields are usable without a preset, or with "Only this time"."""
+        usable = once or not preset
+        return gr.update(interactive=usable), gr.update(interactive=usable)
+
+    once_cb.change(fn=on_once_change, inputs=[once_cb, preset_dropdown], outputs=[txt_prompt, txt_class_name])
+
+    def on_image_changed(once, preset):
+        """A new image: an "Only this time" prompt is dropped and the preset applies again."""
+        if not once: return gr.skip(), gr.skip(), gr.skip()
+        if preset:
+            gr.Info(f"Back to preset '{preset}'.")
+        return False, gr.update(value="", interactive=not preset), gr.update(value="", interactive=not preset)
+
+    # Every image change (Previous/Next, Finish & Next, the Labels page, start, load) updates the counter
+    nav_status.change(fn=on_image_changed, inputs=[once_cb, preset_dropdown],
+                      outputs=[once_cb, txt_prompt, txt_class_name])
+
+    preset_dropdown.change(
+        fn=on_preset_change,
+        inputs=[preset_dropdown, once_cb],
+        outputs=[preset_name_input, preset_table, txt_prompt, txt_class_name, point_label]
+    )
+
+    click_effect.change(
+        fn=lambda effect: gr.update(visible=effect in POINT_EFFECTS),
+        inputs=[click_effect],
+        outputs=[point_label]
+    )
+
+    save_preset_btn.click(
+        fn=on_save_preset,
+        inputs=[preset_name_input, preset_table],
+        outputs=[preset_dropdown]
+    )
+
+    delete_preset_btn.click(
+        fn=on_delete_preset,
+        inputs=[preset_dropdown],
+        outputs=[preset_dropdown]
+    )
+
+    # Init preset list on load
+    demo.load(fn=lambda: gr.update(choices=preset_choices()), inputs=[], outputs=[preset_dropdown])
 
     # Event listeners for inference are defined at the end of the file to include counter updates
 
     
-    # 3b. Select All
-    select_all_btn.click(
-        fn=select_all_candidates,
-        inputs=[st_candidates],
-        outputs=[preview_image, results_list, st_selected_indices]
-    )
+    # Editor
+    select_all_btn.click(fn=lambda: editor.view(None), inputs=[], outputs=editor_outputs, show_progress="hidden")
+    deselect_all_btn.click(fn=lambda: editor.view([]), inputs=[], outputs=editor_outputs, show_progress="hidden")
+    # Releasing the slider applies it right away; the button re-applies the same value
+    select_score_btn.click(fn=editor.on_select_score, inputs=[score_slider], outputs=editor_outputs, show_progress="hidden")
+    score_slider.release(fn=editor.on_select_score, inputs=[score_slider], outputs=editor_outputs, show_progress="hidden")
+    find_similar_btn.click(fn=editor.on_find_similar, inputs=[mask_list, find_similar_neg], outputs=editor_outputs,
+                           show_progress="minimal")
+    select_dupes_btn.click(fn=editor.on_select_duplicates, inputs=[iou_slider, mask_list], outputs=editor_outputs, show_progress="hidden")
+    # While dragging, only the newest position is drawn
+    small_slider.input(fn=editor.on_small_preview, inputs=[small_slider, mask_list], outputs=render_outputs,
+                       show_progress="hidden", trigger_mode="always_last")
+    remove_small_btn.click(fn=editor.on_remove_small, inputs=[small_slider, mask_list], outputs=editor_outputs,
+                           show_progress="hidden")
+    # .input = user changes only, so the image isn't redrawn twice after a refresh
+    mask_list.input(fn=editor.render, inputs=[mask_list], outputs=render_outputs, show_progress="hidden")
+    refine_image.select(fn=editor.on_click, inputs=[mask_list, click_mode], outputs=render_outputs, show_progress="minimal")
+    right_click_data.change(fn=editor.on_right_click, inputs=[right_click_data, mask_list, click_mode], outputs=render_outputs, show_progress="minimal")
+    undo_btn.click(fn=editor.on_undo, inputs=[mask_list], outputs=render_outputs, show_progress="hidden")
+    revert_btn.click(fn=editor.on_revert, inputs=[mask_list], outputs=render_outputs, show_progress="hidden")
+    class_select.input(fn=editor.on_select_classes, inputs=[class_select, mask_list], outputs=editor_outputs,
+                       show_progress="hidden")
+    # Ask first: the js passes the popup's answer as the second input ("yes" / "no")
+    delete_btn.click(fn=editor.on_delete, inputs=[mask_list, confirmed], outputs=editor_outputs, show_progress="hidden",
+                     js="(sel, _) => [sel, (!sel || !sel.length || confirm(`Delete ${sel.length} selected mask(s)?\\nThey go to the Deleted list.`)) ? 'yes' : 'no']")
+    refine_masks_btn.click(fn=editor.on_refine_masks, inputs=[mask_list], outputs=editor_outputs)
+    history_action.change(fn=editor.on_history_action, inputs=[history_action, mask_list], outputs=editor_outputs, show_progress="hidden")
+    number_click.change(fn=editor.on_number_click, inputs=[number_click, mask_list], outputs=editor_outputs, show_progress="hidden")
+    restore_btn.click(fn=editor.on_restore, inputs=[deleted_list, mask_list], outputs=editor_outputs, show_progress="hidden")
+    renumber_btn.click(fn=editor.on_renumber, inputs=[mask_list, confirmed], outputs=editor_outputs, show_progress="hidden",
+                       js="(sel, _) => [sel, confirm('Renumber the masks 1..N?\\nThe Deleted list is emptied for good.') ? 'yes' : 'no']")
 
-    deselect_all_btn.click(
-        fn=deselect_all_candidates,
-        inputs=[st_candidates],
-        outputs=[preview_image, results_list, st_selected_indices]
-    )
-    
-    # 3c. List Select
-    results_list.change(
-        fn=on_selection_change,
-        inputs=[results_list, st_candidates],
-        outputs=[preview_image, st_selected_indices]
-    )
-    
-    # 5. Confirm Selection -> Go to Editor
-    confirm_btn.click(
-        fn=add_to_store_wrapper,
-        inputs=[st_candidates, st_selected_indices],
-        outputs=[status_box, tabs]
-    ).then(
-        fn=init_editor,
-        inputs=[],
-        outputs=[refine_image, object_list]
-    )
-    
-    # 6. Editor Interactions
-    object_list.change(
-        fn=init_editor,
-        inputs=[object_list],
-        outputs=[refine_image, object_list]
-    )
-
-    refine_image.select(
-        fn=on_image_click,
-        inputs=[refine_image, object_list, click_mode],
-        outputs=[refine_image]
-    )
-    
-    undo_btn.click(
-        fn=on_undo,
-        inputs=[object_list],
-        outputs=[refine_image]
-    )
-    
-    revert_btn.click(
-        fn=revert_object_refinement,
-        inputs=[object_list],
-        outputs=[refine_image]
-    )
-    
-    delete_btn.click(
-        fn=on_delete,
-        inputs=[object_list],
-        outputs=[refine_image, object_list]
-    )
-    
     export_btn.click(
         fn=export_results,
-        inputs=[txt_output_dir, export_type, zip_export],
+        inputs=[txt_output_dir, export_type, zip_export, label_table, export_formats],
         outputs=[export_status]
     )
+    # "Select All" ticks every format; unticking it goes back to masks only.
+    # .input only fires on user clicks, so the two don't keep updating each other.
+    export_all.input(fn=select_all_formats, inputs=[export_all], outputs=[export_formats])
+    export_formats.input(fn=all_formats_selected, inputs=[export_formats], outputs=[export_all])
     
     # Helper to get project status
     def get_project_status():
@@ -1093,11 +1692,10 @@ with gr.Blocks() as demo:
 
     # Helper to get current image counter string
     def get_image_counter():
-        if not controller.project.playlist: return "Image 0/0"
-        return f"Image {controller.project.current_index + 1}/{len(controller.project.playlist)}"
+        return editor.image_counter()
 
     # Finish Image & Next
-    def on_finish_image():
+    def on_finish_image(stay_tab=3):
         print("🏁 Finishing image...")
         # Ensure current state is saved before moving
         if controller.current_image_path:
@@ -1122,13 +1720,14 @@ with gr.Blocks() as demo:
                 None, # st_crop_box
                 gr.update(value=[]),  # crop_list_display
                 gr.update(value="Crop Initial Image"), # click_effect
-                get_export_status() # Update export status
+                get_export_status(), # Update export status
+                [] # st_points
             )
         else:
             print("🛑 Playlist finished.")
             # End of playlist
             return (
-                gr.update(selected=3), # Stay on Editor Tab
+                gr.update(selected=stay_tab), # Stay on this page
                 gr.update(), 
                 gr.update(),
                 [], [], None, 
@@ -1136,13 +1735,27 @@ with gr.Blocks() as demo:
                 gr.update(),
                 gr.update(),
                 gr.update(), # click_effect
-                get_export_status() # Update export status
+                get_export_status(), # Update export status
+                [] # st_points
             )
 
-    finish_img_btn.click(
-        fn=on_finish_image,
-        outputs=[tabs, img_input, st_clean_input_image, st_boxes, st_labels, st_pending_point, nav_status, st_crop_box, crop_list_display, click_effect, export_status_display]
-    )
+    finish_outputs = [tabs, img_input, st_clean_input_image, st_boxes, st_labels, st_pending_point, nav_status,
+                      st_crop_box, crop_list_display, click_effect, export_status_display, st_points]
+
+    def finish_confirm_js(hover_id):
+        """js for a Finish button: "no" when Refine Masks is due and the user cancels the popup."""
+        return ("(_) => { const d = document.querySelector('" + hover_id + " .hover-data'); "
+                "return (d && d.dataset.map && d.dataset.refined === '0' && "
+                "!confirm('Refine Masks has not been applied to this image.\\nFinish anyway?')) ? 'no' : 'yes'; }")
+
+    def on_finish_image_confirmed(answer, stay_tab=3):
+        if answer != "yes": return tuple(gr.skip() for _ in finish_outputs)
+        return on_finish_image(stay_tab)
+
+    finish_img_btn.click(fn=on_finish_image_confirmed, inputs=[confirmed], outputs=finish_outputs,
+                         js=finish_confirm_js("#editor-hover-data"))
+    labels_finish_img_btn.click(fn=lambda answer: on_finish_image_confirmed(answer, 5), inputs=[confirmed],
+                                outputs=finish_outputs, js=finish_confirm_js("#labels-hover-data"))
     
     # Finish (Save Only) Logic
     def on_finish_save():
@@ -1157,20 +1770,16 @@ with gr.Blocks() as demo:
         # Update status display (but don't move tabs)
         return get_export_status()
 
-    finish_save_btn.click(
-        fn=on_finish_save,
-        outputs=[export_status_display]
-    )
+    def on_finish_save_confirmed(answer):
+        return on_finish_save() if answer == "yes" else gr.skip()
+
+    finish_save_btn.click(fn=on_finish_save_confirmed, inputs=[confirmed], outputs=[export_status_display],
+                          js=finish_confirm_js("#editor-hover-data"))
+    labels_finish_save_btn.click(fn=on_finish_save_confirmed, inputs=[confirmed], outputs=[export_status_display],
+                                 js=finish_confirm_js("#labels-hover-data"))
     
-    # Add & Generate More Logic
-    def add_and_restart(candidates, selected_indices, clean_img):
-        if not selected_indices: raise gr.Error("No masks selected.")
-        controller.add_candidates_to_store(candidates, selected_indices)
-        
-        # Auto-save
-        controller.auto_save()
-        
-        # Return updates to switch to Input tab and clear prompts
+    # Back to the input screen to find more masks on the same image
+    def on_generate_more(clean_img):
         return (
             gr.update(selected=1), # Switch to Input
             gr.update(value=clean_img, interactive=True), # Reset img_input
@@ -1178,49 +1787,34 @@ with gr.Blocks() as demo:
             [], # st_labels (clear)
             None, # st_pending (clear)
             gr.update(value=[]), # box_list_display (clear)
-            gr.update(value="Crop Initial Image") # Reset click effect
+            [] # st_points (clear)
         )
 
-    add_more_btn.click(
-        fn=add_and_restart,
-        inputs=[st_candidates, st_selected_indices, st_clean_input_image],
-        outputs=[tabs, img_input, st_boxes, st_labels, st_pending_point, box_list_display, click_effect]
-    )
-    
-    # Update status on enter editor
-    confirm_btn.click(
-        fn=add_to_store_wrapper,
-        inputs=[st_candidates, st_selected_indices],
-        outputs=[status_box, tabs]
-    ).then(
-        fn=lambda: (controller.auto_save(), None)[1], # Auto-save on confirm
-        inputs=[],
-        outputs=[]
-    ).then(
-        fn=init_editor,
-        inputs=[],
-        outputs=[refine_image, object_list]
-    ).then(
-        fn=get_image_counter,
-        outputs=[editor_img_counter]
-    )
-    
-    # Update counter on enter results
+    for btn in (generate_more_btn, labels_generate_more_btn):
+        btn.click(
+            fn=on_generate_more,
+            inputs=[st_clean_input_image],
+            outputs=[tabs, img_input, st_boxes, st_labels, st_pending_point, box_list_display, st_points]
+        )
+
+    # Run inference, then show the results in the editor
+    def run_inference_once_aware(clean_image, text_prompt, boxes, labels, class_name, crop_box, preset, points, once):
+        # "Only this time": run the text prompt, the preset stays selected for the next images
+        return run_inference_fn(clean_image, text_prompt, boxes, labels, class_name, crop_box,
+                                "" if once else preset, points)
+
     run_btn.click(
         fn=start_inference,
-        inputs=[st_clean_input_image, txt_prompt, st_boxes],
+        inputs=[st_clean_input_image, txt_prompt, st_boxes, preset_dropdown, st_points, once_cb],
         outputs=[run_btn]
     ).then(
-        fn=run_inference_fn,
-        inputs=[st_clean_input_image, txt_prompt, st_boxes, st_labels, txt_class_name, st_crop_box],
-        outputs=[st_candidates, st_current_image, tabs, txt_prompt, txt_class_name]
+        fn=run_inference_once_aware,
+        inputs=[st_clean_input_image, txt_prompt, st_boxes, st_labels, txt_class_name, st_crop_box, preset_dropdown, st_points, once_cb],
+        outputs=[tabs, txt_prompt, txt_class_name]
     ).then(
-        fn=render_results_step2,
-        inputs=[st_candidates, st_current_image],
-        outputs=[results_list, preview_image, st_selected_indices]
-    ).then(
-        fn=get_image_counter,
-        outputs=[result_img_counter]
+        fn=editor.after_inference,
+        inputs=[],
+        outputs=editor_outputs
     ).then(
         fn=lambda: gr.update(value="Run Inference", interactive=True),
         inputs=[],
@@ -1242,42 +1836,65 @@ with gr.Blocks() as demo:
             gr.update(value=[]), # Clear crop list
             gr.update(value="Crop Initial Image"), # Reset click effect
             gr.update(value="", choices=[]), # Clear prompt history
-            gr.update(value="", choices=[])  # Clear class name history
+            gr.update(value="", choices=[]), # Clear class name history
+            [], # Clear points
+            [] # Clear export labels
         )
 
     reset_btn.click(
         fn=on_reset,
         inputs=[],
-        outputs=[tabs, export_status_display, export_status, start_btn, img_input, st_boxes, st_labels, st_pending_point, nav_status, st_crop_box, crop_list_display, click_effect, txt_prompt, txt_class_name]
+        outputs=[tabs, export_status_display, export_status, start_btn, img_input, st_boxes, st_labels, st_pending_point, nav_status, st_crop_box, crop_list_display, click_effect, txt_prompt, txt_class_name, st_points, label_table]
     )
     
+    # Refresh keeps the current selection
+    refresh_editor_btn.click(fn=editor.view, inputs=[mask_list], outputs=editor_outputs, show_progress="hidden")
+
     # Tab Switching Logic
-    def on_tab_select(evt: gr.SelectData):
-        print(f"Tab selected: {evt.value}, Index: {evt.index}")
-        if evt.value == "Editor" or evt.index == 3:
-            img, radio = init_editor(None)
-            counter = get_image_counter()
-            print(f"Editor Init: Image={img is not None}, Counter={counter}")
-            return img, radio, counter
-        return gr.update(), gr.update(), gr.update()
+    # (gr.Tabs.select doesn't fire in this Gradio version, so listen on the tabs themselves)
+    # This also fires when inference switches to the editor, possibly before its own update
+    editor_screen.select(fn=editor.on_open, inputs=[mask_list], outputs=editor_outputs, show_progress="hidden")
 
-    tabs.select(
-        fn=on_tab_select,
-        inputs=[],
-        outputs=[refine_image, object_list, editor_img_counter]
-    )
-    
-    # Refresh Button Logic
-    def on_refresh_editor():
-        img, radio = init_editor(None)
-        counter = get_image_counter()
-        return img, radio, counter
+    # Labels page
+    labels_outputs = [label_image, labels_hover, labels_palette, labels_classes, labels_mask_list,
+                      labels_counter, labels_name, labels_merge_history]
+    assert len(labels_outputs) == labeler.VIEW_LEN
+    labels_screen.select(fn=labeler.on_open, inputs=[labels_mask_list], outputs=labels_outputs, show_progress="hidden")
+    labels_select.change(fn=labeler.on_select, inputs=[labels_select, labels_mask_list], outputs=labels_outputs, show_progress="hidden")
+    labels_set.change(fn=labeler.on_label_key, inputs=[labels_set, labels_mask_list], outputs=labels_outputs, show_progress="hidden")
+    labels_paint.change(fn=labeler.on_paint, inputs=[labels_paint, labels_mask_list], outputs=labels_outputs, show_progress="hidden")
+    labels_class.change(fn=labeler.on_select_class, inputs=[labels_class], outputs=labels_outputs, show_progress="hidden")
+    labels_merge.change(fn=labeler.on_merge_click, inputs=[labels_merge, labels_mask_list], outputs=labels_outputs, show_progress="hidden")
+    # Refine Masks runs SAM per mask: keep the progress bar
+    labels_refine_btn.click(fn=labeler.on_refine_masks, inputs=[labels_mask_list], outputs=labels_outputs)
+    labels_undo_merge_btn.click(fn=labeler.on_undo_merge, inputs=[labels_mask_list], outputs=labels_outputs,
+                                show_progress="hidden")
+    labels_delete_btn.click(fn=labeler.on_delete, inputs=[labels_mask_list, confirmed], outputs=labels_outputs,
+                            show_progress="hidden",
+                            js="(sel, _) => [sel, (!sel || !sel.length || confirm(`Delete ${sel.length} selected mask(s)?\\nThey go to the Deleted list on the Editor page.`)) ? 'yes' : 'no']")
+    labels_merge_btn.click(fn=labeler.on_merge, inputs=[labels_mask_list], outputs=labels_outputs, show_progress="hidden")
+    labels_set_btn.click(fn=labeler.set_label, inputs=[labels_name, labels_mask_list], outputs=labels_outputs, show_progress="hidden")
+    labels_mask_list.input(fn=labeler.view, inputs=[labels_mask_list], outputs=labels_outputs, show_progress="hidden")
+    labels_all_btn.click(fn=lambda: labeler.view([o.object_id for o in controller.sorted_objects()]),
+                         inputs=[], outputs=labels_outputs, show_progress="hidden")
+    labels_none_btn.click(fn=lambda: labeler.view([]), inputs=[], outputs=labels_outputs, show_progress="hidden")
+    # Changing the image here also moves the Input screen to it
+    input_sync = [img_input, st_clean_input_image, st_boxes, st_labels, st_pending_point, nav_status, st_points]
+    def sync_input():
+        return (controller.current_image, controller.current_image, [], [], None, editor.image_counter(), [])
+    labels_prev_btn.click(fn=lambda: labeler.on_navigate(-1), inputs=[], outputs=labels_outputs, show_progress="hidden").then(
+        fn=sync_input, inputs=[], outputs=input_sync)
+    labels_next_btn.click(fn=lambda: labeler.on_navigate(1), inputs=[], outputs=labels_outputs, show_progress="hidden").then(
+        fn=sync_input, inputs=[], outputs=input_sync)
 
-    refresh_editor_btn.click(
-        fn=on_refresh_editor,
+    export_screen.select(
+        fn=lambda: (controller.get_label_rows(), get_export_status()),
         inputs=[],
-        outputs=[refine_image, object_list, editor_img_counter]
+        outputs=[label_table, export_status_display]
     )
+
+    # Remember label edits even if the user leaves the tab without exporting
+    label_table.input(fn=controller.set_label_rows, inputs=[label_table], outputs=[])
 
     # Load JS
     demo.load(None, None, None, js=custom_js)

@@ -43,6 +43,8 @@ output/
 test_output/
 temp/
 saved_projects/
+presets.json
+presets.json.tmp
 output.zip
 
 # Model Weights (Do NOT Include)
@@ -62,3 +64,6 @@ sam3_checkpoint.pt
 # Environment files
 .env
 .env.*
+
+# Quantized Molmo3 models saved by the app
+local_models/

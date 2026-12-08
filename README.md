@@ -61,6 +61,21 @@ This was a big exploration of how to vibe-code my way through such a project. So
     uv sync
     ```
 
+    **NVIDIA GPU (Windows/Linux):** Install the CUDA 12.8 builds of PyTorch instead:
+    ```bash
+    uv sync --extra cuda
+    ```
+    An NVIDIA driver compatible with CUDA 12.8 is required. A separate CUDA Toolkit installation is not needed.
+    Keep the extra enabled when running the app so `uv` preserves the CUDA packages:
+    ```bash
+    uv run --extra cuda app.py
+    ```
+    Verify GPU access:
+    ```bash
+    uv run --extra cuda python -c "import torch; print(torch.__version__); print('CUDA:', torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
+    ```
+    The app automatically selects CUDA when it is available.
+
 3.  **Run the Application**
     Use `uv run` to start the app.
 
@@ -79,6 +94,20 @@ This was a big exploration of how to vibe-code my way through such a project. So
     ```
 
     *Tip: You can also create a `.env` file (not committed) to store your token.*
+
+    **Text prompts with Molmo3 (optional):** choose the model for text prompts and presets at startup.
+    ```powershell
+    uv run app.py --model molmo3-8b-4bit
+    ```
+    | `--model` | Weights downloaded once (fp32, from `allenai/Molmo3-*`) | GPU memory |
+    |---|---|---|
+    | `sam3` (default) | — | ~5 GB |
+    | `molmo3-8b-4bit` | 34.8 GB | ~7 GB |
+    | `molmo3-4b-8bit` | 19.5 GB | ~5 GB |
+    | `molmo3-4b-4bit` | 19.5 GB | ~3.5 GB |
+    | `molmo3-4b` / `molmo3-8b` (bf16) | 19.5 / 34.8 GB | ~16 / 24 GB |
+
+    With a Molmo3 model, SAM3's text model is not loaded. The SAM3 tracker still handles click refinement, point prompts and Refine Masks; it runs on the CPU when the GPU has no room left. Added boxes only work with SAM3. You can also set the model with the `SAM3_MODEL` environment variable.
 
 4.  **Access the Interface**
     Once the application starts, open your browser and navigate to the local URL provided in the terminal (typically `http://127.0.0.1:7860`).

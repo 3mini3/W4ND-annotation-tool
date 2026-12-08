@@ -1,13 +1,18 @@
-from .schemas import GlobalStore, ObjectState, SelectorInput, ProjectState
-from .inference import search_objects, refine_object
+from .schemas import ClickRecord, GlobalStore, ObjectState, PointClick, PromptItem, SelectorInput, ProjectState
+from .inference import search_objects, segment_points, refine_object
 from .dataset_manager import DatasetManager
 from .view_helpers import draw_candidates
+from .utils import fill_holes, join_contours, mask_bbox, mask_box_xyxy, mask_iou, region_count, small_regions
 from PIL import Image
 import numpy as np
+import yaml
 import os
 import shutil
 import uuid
 import cv2
+
+# What export_data can write: segmentation masks and/or bounding boxes
+EXPORT_FORMATS = ("mask", "bbox")
 
 class AppController:
     def __init__(self):
@@ -61,6 +66,22 @@ class AppController:
         except Exception as e:
             print(f"Error loading image {path}: {e}")
             return None
+
+    def prune_current_image(self):
+        """Drop the current image from the project (the file on disk stays), with its masks.
+        Opens the image that takes its place, or the previous one at the end. Returns it, or None."""
+        playlist = self.project.playlist
+        if not playlist or self.current_image_path not in playlist:
+            return None
+        index = playlist.index(self.current_image_path)
+        playlist.pop(index)
+        self.project.annotations.pop(self.current_image_path, None)
+        self.current_image, self.current_image_path = None, None
+        self.store = GlobalStore()
+        if not playlist:
+            self.project.current_index = 0
+            return None
+        return self.load_image_at_index(min(index, len(playlist) - 1))
 
     def next_image(self):
         return self.load_image_at_index(self.project.current_index + 1)
@@ -126,14 +147,136 @@ class AppController:
         # We return candidates, but don't add to store yet (UI will decide)
         return candidates
 
+    def search_preset(self, prompts: list[PromptItem], crop_box: list[int] = None):
+        """Run every prompt of a preset on the current image and return all candidates."""
+        for item in prompts:
+            self.update_history(item.prompt, item.class_name)
+        if self.current_image is None: return []
+
+        # Boxes are examples of a single object type, so they don't apply to a preset
+        return search_objects(SelectorInput(
+            image=self.current_image,
+            prompts=prompts,
+            crop_box=crop_box
+        ))
+
+    def search_points(self, points: list[PointClick], crop_box: list[int] = None):
+        """Segment one object per include point and return the candidates."""
+        for p in points:
+            self.update_history(None, p.class_name)
+        if self.current_image is None: return []
+        return segment_points(self.current_image, points, crop_box)
+
     def add_candidates_to_store(self, candidates: list[ObjectState], selected_indices: list[int]):
         added_ids = []
         for idx in selected_indices:
             if 0 <= idx < len(candidates):
                 obj_state = candidates[idx]
+                obj_state.number = self._next_number()
                 self.store.objects[obj_state.object_id] = obj_state
                 added_ids.append(obj_state.object_id)
+        if added_ids: self.store.refined = False
         return added_ids
+
+    def find_similar(self, exemplar_ids: list[str], use_deleted: bool = True, min_iou: float = 0.5) -> dict:
+        """Search this image for objects like the given masks (SAM3 exemplars) and add the new ones.
+
+        Each exemplar mask's box is a positive example; with `use_deleted`, the deleted masks'
+        boxes are negative ones ("not this"). Results overlapping a mask already on the image,
+        or a deleted one, by IoU >= `min_iou` are dropped. New masks get the exemplars' most
+        common class. Returns {"found": all results, "added": IDs of the new masks}.
+        """
+        if self.current_image is None: return {"found": 0, "added": []}
+        exemplars = [self.store.objects[i] for i in exemplar_ids if i in self.store.objects]
+        positives = [b for b in (mask_box_xyxy(o.binary_mask) for o in exemplars) if b]
+        if not positives: return {"found": 0, "added": []}
+        negatives = []
+        if use_deleted:
+            negatives = [b for b in (mask_box_xyxy(o.binary_mask) for o in self.store.deleted.values()) if b]
+        classes = [o.class_name for o in exemplars]
+        class_name = max(dict.fromkeys(classes), key=classes.count)  # most common, first on ties
+
+        candidates = search_objects(SelectorInput(
+            image=self.current_image,
+            class_name_override=class_name,
+            input_boxes=positives + negatives,
+            input_labels=[1] * len(positives) + [0] * len(negatives),
+        ))
+        existing = [o.binary_mask for o in [*self.store.objects.values(), *self.store.deleted.values()]]
+        new = [c for c in candidates if all(mask_iou(c.binary_mask, m) < min_iou for m in existing)]
+        added = self.add_candidates_to_store(new, range(len(new)))
+        return {"found": len(candidates), "added": added}
+
+    def _next_number(self) -> int:
+        """Numbers keep counting past deleted masks until they are renumbered."""
+        numbers = [o.number for o in [*self.store.objects.values(), *self.store.deleted.values()]]
+        return max(numbers, default=0) + 1
+
+    def sorted_objects(self, deleted: bool = False) -> list[ObjectState]:
+        objects = self.store.deleted if deleted else self.store.objects
+        return sorted(objects.values(), key=lambda o: o.number)
+
+    def objects_with_score(self, max_score: float) -> list[str]:
+        """IDs of the masks scoring at most `max_score` (the doubtful ones), in number order."""
+        return [o.object_id for o in self.sorted_objects() if o.score <= max_score + 1e-9]
+
+    def find_duplicates(self, min_iou: float) -> list[tuple[str, str, float]]:
+        """Masks that overlap a better-scoring mask by IoU >= `min_iou`, any class.
+
+        Returns (duplicate ID, kept ID, IoU); masks are kept greedily from the highest score,
+        so each duplicate points at the mask it duplicates.
+        """
+        objects = sorted(self.store.objects.values(), key=lambda o: (-o.score, o.number))
+        info = []
+        for o in objects:
+            ys, xs = np.nonzero(o.binary_mask)
+            if len(xs) == 0: continue
+            info.append((o, (ys.min(), ys.max() + 1, xs.min(), xs.max() + 1), len(xs)))
+
+        kept, duplicates = [], []
+        for o, (y0, y1, x0, x1), area in info:
+            match = None
+            for k, (ky0, ky1, kx0, kx1), karea in kept:
+                # Skip pairs whose boxes don't touch, and compare the rest inside their joint box
+                if ky0 >= y1 or y0 >= ky1 or kx0 >= x1 or x0 >= kx1: continue
+                # IoU can't reach the threshold when the areas differ too much
+                if min(area, karea) < min_iou * max(area, karea): continue
+                by0, by1, bx0, bx1 = min(y0, ky0), max(y1, ky1), min(x0, kx0), max(x1, kx1)
+                a = o.binary_mask[by0:by1, bx0:bx1]
+                b = k.binary_mask[by0:by1, bx0:bx1]
+                inter = int(np.count_nonzero(np.logical_and(a, b)))
+                iou = inter / (area + karea - inter)
+                if iou >= min_iou - 1e-9:
+                    match = (k.object_id, iou)
+                    break
+            if match:
+                duplicates.append((o.object_id, *match))
+            else:
+                kept.append((o, (y0, y1, x0, x1), area))
+        return duplicates
+
+    def delete_objects(self, obj_ids: list[str]):
+        """Move objects to the deleted list."""
+        for obj_id in obj_ids:
+            if obj_id in self.store.objects:
+                self.store.deleted[obj_id] = self.store.objects.pop(obj_id)
+
+    def restore_objects(self, obj_ids: list[str]):
+        """Move objects back from the deleted list."""
+        for obj_id in obj_ids:
+            if obj_id in self.store.deleted:
+                self.store.objects[obj_id] = self.store.deleted.pop(obj_id)
+                self.store.refined = False
+
+    def renumber(self):
+        """Number the objects 1..N again and drop the deleted ones for good."""
+        objects = self.sorted_objects()
+        for number, obj in enumerate(objects, start=1):
+            obj.number = number
+        self.store.objects = {obj.object_id: obj for obj in objects}
+        self.store.deleted = {}
+        self.store.merges = [] # Their merged masks are gone for good
+        self.store.clicks = [c for c in self.store.clicks if c.obj_id in self.store.objects]
 
     def get_candidate_preview(self, candidates: list[ObjectState], selected_index: int | set | list = None):
         """Generate preview image with candidates drawn."""
@@ -154,167 +297,391 @@ class AppController:
             ])
         return data
         
-    def refine_object(self, obj_id: str, point: list[int], label: int):
+    def refine_object(self, obj_id: str, point: list[int], label: int, selected_ids: list[str] = None):
+        """Record a click on a mask and refine it. `selected_ids`: the selection at that moment."""
         if obj_id not in self.store.objects: return None
         if self.current_image is None: return None
-        
-        obj = self.store.objects[obj_id]
-        
-        # Update history
-        obj.input_points.append(point)
-        obj.input_labels.append(label)
-        
-        print(f"Refining {obj_id}: Points={obj.input_points}, Labels={obj.input_labels}")
-        
-        # Run Refiner
-        new_mask = refine_object(self.current_image, obj)
-        
-        # Update Mask
-        obj.binary_mask = new_mask
-        
-        return new_mask
+        self.store.clicks.append(ClickRecord(
+            obj_id=obj_id, point=list(point), label=label,
+            selected=list(selected_ids) if selected_ids is not None else [obj_id]
+        ))
+        return self._apply_clicks(obj_id)
 
-    def undo_last_point(self, obj_id: str):
-        if obj_id not in self.store.objects: return None
+    def _apply_clicks(self, obj_id: str):
+        """Rebuild an object's points from the click history and refine its mask again."""
         obj = self.store.objects[obj_id]
-        
-        if not obj.input_points:
-            return obj.binary_mask # Nothing to undo
-            
-        # Remove last
-        obj.input_points.pop()
-        obj.input_labels.pop()
-        
-        # If no points left, revert to initial
-        if not obj.input_points:
+        self.store.refined = False # The mask changes: Refine Masks is due again
+        clicks = [c for c in self.store.clicks if c.obj_id == obj_id]
+        obj.input_points = [list(c.point) for c in clicks]
+        obj.input_labels = [c.label for c in clicks]
+        if not clicks:
             obj.binary_mask = obj.initial_mask
             return obj.binary_mask
-            
-        # Otherwise re-run refinement
-        print(f"Refining (Undo) {obj_id}: Points={obj.input_points}, Labels={obj.input_labels}")
-        new_mask = refine_object(self.current_image, obj)
-        obj.binary_mask = new_mask
-        return new_mask
+
+        print(f"Refining {obj_id}: Points={obj.input_points}, Labels={obj.input_labels}")
+        obj.binary_mask = refine_object(self.current_image, obj)
+        return obj.binary_mask
+
+    def visible_clicks(self) -> list[tuple[int, ClickRecord]]:
+        """(index in the history, click) for clicks on masks that aren't deleted."""
+        return [(i, c) for i, c in enumerate(self.store.clicks) if c.obj_id in self.store.objects]
+
+    def clicks_for_selection(self, selected_ids) -> list[tuple[int, ClickRecord]]:
+        """Clicks made while exactly these masks were selected (ignoring masks deleted since)."""
+        current = set(selected_ids or [])
+        return [(i, c) for i, c in self.visible_clicks()
+                if set(c.selected) & self.store.objects.keys() == current]
+
+    def edit_click(self, index: int, action: str):
+        """Change one click of the history: "flip" include/exclude or "delete" it."""
+        if not 0 <= index < len(self.store.clicks): return None
+        click = self.store.clicks[index]
+        if action == "flip":
+            click.label = 1 - click.label
+        elif action == "delete":
+            del self.store.clicks[index]
+        else:
+            raise ValueError(f"Unknown click action: {action}")
+        if click.obj_id in self.store.objects:
+            return self._apply_clicks(click.obj_id)
+        return None
+
+    def find_nearest_object(self, point: list[int], among: list[str] = None):
+        """Return the ID of the object under the point, or else the closest one.
+
+        If several masks cover the point, the smallest one wins.
+        `among` limits the search to these object IDs.
+        """
+        x, y = point
+        # Masks by the distance from the point to their box, a lower bound of the real distance,
+        # so the exact distance is only computed (inside the box) while it can still win
+        boxes = []
+        for obj_id, obj in self.store.objects.items():
+            if among is not None and obj_id not in among: continue
+            box = mask_bbox(obj.binary_mask)
+            if box is None: continue
+            y0, y1, x0, x1 = box
+            dx = max(x0 - x, 0, x - (x1 - 1))
+            dy = max(y0 - y, 0, y - (y1 - 1))
+            boxes.append((dx * dx + dy * dy, obj_id, box))
+        boxes.sort(key=lambda b: b[0])
+
+        best_id, best_key = None, None
+        for bound, obj_id, (y0, y1, x0, x1) in boxes:
+            if best_key is not None and bound > best_key[0]: break
+            ys, xs = np.nonzero(self.store.objects[obj_id].binary_mask[y0:y1, x0:x1])
+            distance = int(((xs + x0 - x) ** 2 + (ys + y0 - y) ** 2).min())
+            key = (distance, len(xs))
+            if best_key is None or key < best_key:
+                best_id, best_key = obj_id, key
+        return best_id
+
+    def undo_last_refinement(self):
+        """Undo the last click on this image, whichever object it refined."""
+        clicks = self.visible_clicks()
+        if not clicks: return None
+        return self.edit_click(clicks[-1][0], "delete")
+
+    def undo_last_point(self, obj_id: str):
+        """Undo the last click on one object."""
+        clicks = [i for i, c in self.visible_clicks() if c.obj_id == obj_id]
+        if not clicks:
+            return self.store.objects[obj_id].binary_mask if obj_id in self.store.objects else None
+        return self.edit_click(clicks[-1], "delete")
 
     def remove_object(self, obj_id: str):
         if obj_id in self.store.objects:
             del self.store.objects[obj_id]
+            self.store.clicks = [c for c in self.store.clicks if c.obj_id != obj_id]
             return True
         return False
 
     def revert_object(self, obj_id: str):
         """Revert object to its initial state (before refinement)."""
         if obj_id not in self.store.objects: return None
-        obj = self.store.objects[obj_id]
-        
-        # Reset to initial mask
-        obj.binary_mask = obj.initial_mask
-        # Clear points
-        obj.input_points = []
-        obj.input_labels = []
-        
-        return obj.binary_mask
+        self.store.clicks = [c for c in self.store.clicks if c.obj_id != obj_id]
+        return self._apply_clicks(obj_id)
 
-    def export_data(self, output_dir: str, purge: bool = False, zip_output: bool = False):
-        """Export all images and annotations in playlist to YOLO format."""
-        
+    def known_labels(self) -> list[str]:
+        """Class names used on any image of this project so far, plus the class name overrides, sorted.
+
+        A label stays listed after its last mask is relabeled, so the number keys of the
+        label palette don't shift in the middle of a review (until the project is reloaded).
+        """
+        if getattr(self, "_seen_labels", (None,))[0] is not self.project:
+            self._seen_labels = (self.project, set())
+        seen = self._seen_labels[1]
+        stores = [*self.project.annotations.values(), self.store]
+        seen.update(o.class_name for store in stores for o in store.objects.values())
+        seen.update(self.project.class_name_history)
+        return sorted(n for n in seen if n)
+
+    def relabel(self, obj_ids: list[str], class_name: str) -> int:
+        """Change the class name of these masks on the current image. Returns how many changed."""
+        class_name = (class_name or "").strip()
+        if not class_name: raise ValueError("Empty label")
+        self.known_labels() # Remember the labels about to lose masks, so they keep their numbers
+        changed = 0
+        for obj_id in obj_ids:
+            obj = self.store.objects.get(obj_id)
+            if obj and obj.class_name != class_name:
+                obj.class_name = class_name
+                changed += 1
+        return changed
+
+    def get_label_rows(self):
+        """Rows for the export label table: [class name, object count, export label]."""
+        if self.current_image_path:
+            self.project.annotations[self.current_image_path] = self.store
+        counts = {}
+        for store in self.project.annotations.values():
+            for obj in store.objects.values():
+                counts[obj.class_name] = counts.get(obj.class_name, 0) + 1
+        return [[name, counts[name], self.get_export_label(name)] for name in sorted(counts)]
+
+    def merge_objects(self, obj_ids: list[str]):
+        """Make these masks one instance: the lowest-numbered one takes all their pixels
+        and keeps its label; the others go to the deleted list. Returns the kept ID or None.
+
+        The merged mask starts fresh (its refinement clicks are dropped), as the result
+        of earlier clicks is now part of its initial mask.
+        """
+        objects = sorted((self.store.objects[i] for i in dict.fromkeys(obj_ids) if i in self.store.objects),
+                         key=lambda o: o.number)
+        if len(objects) < 2: return None
+        target, others = objects[0], objects[1:]
+        merged = {o.object_id for o in objects}
+        # Everything undo_merge needs to put it back
+        self.store.merges.append({
+            "target": target.object_id,
+            "others": [o.object_id for o in others],
+            "numbers": [o.number for o in objects],
+            "before": {k: getattr(target, k) for k in
+                       ("binary_mask", "initial_mask", "input_points", "input_labels", "score", "anchor_box")},
+            "clicks": [(i, c) for i, c in enumerate(self.store.clicks) if c.obj_id in merged],
+            "refined": self.store.refined,
+        })
+        mask = np.logical_or.reduce([o.binary_mask.astype(bool) for o in objects])
+        ys, xs = np.nonzero(mask)
+        target.binary_mask = mask
+        target.initial_mask = mask.copy()
+        target.input_points, target.input_labels = [], []
+        target.score = max(o.score for o in objects)
+        if len(xs):
+            target.anchor_box = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+        self.store.refined = False
+        self.store.clicks = [c for c in self.store.clicks if c.obj_id not in merged]
+        self.delete_objects([o.object_id for o in others])
+        return target.object_id
+
+    def undo_merge(self):
+        """Undo the newest merge on this image: the kept mask gets its old shape back and the
+        merged ones return from the deleted list. Returns the record, or None if there is none.
+        Raises ValueError when the kept mask was deleted since."""
+        if not self.store.merges: return None
+        record = self.store.merges[-1]
+        target = self.store.objects.get(record["target"])
+        if target is None:
+            raise ValueError("The merged mask was deleted; restore it first.")
+        self.store.merges.pop()
+        for key, value in record["before"].items():
+            setattr(target, key, value)
+        self.restore_objects([i for i in record["others"] if i in self.store.deleted])
+        for index, click in record["clicks"]:
+            self.store.clicks.insert(min(index, len(self.store.clicks)), click)
+        self.store.refined = record["refined"]
+        return record
+
+    def refine_masks(self, progress=None) -> dict:
+        """Post-processing for every mask of the image (Refine Masks), safe to repeat:
+
+        1. An include point at the center of the mask's visible part (where its number is drawn),
+           then SAM again. Skipped when an include point is already there, and for masks made
+           of several regions (merged masks), which SAM would turn into one.
+        2. Morphological hole filling (closing, then enclosed holes).
+
+        Returns counts: {"masks", "sam", "filled_px"}.
+        """
+        from .view_helpers import inner_point, stack_masks
+        objects = self.sorted_objects()
+        stats = {"masks": len(objects), "sam": 0, "filled_px": 0}
+        if self.current_image is None or not objects: return stats
+        owner = stack_masks([o.binary_mask for o in objects], self.current_image.size[::-1])
+        near = max(4, max(self.current_image.size) // 200) # "already there" distance, px
+        for i, obj in enumerate(objects):
+            if progress: progress((i, len(objects)), desc=f"Refining #{obj.number}")
+            box = mask_bbox(obj.binary_mask)
+            if box is None: continue
+            y0, y1, x0, x1 = box
+            center = (inner_point(owner[y0:y1, x0:x1] == i, (x0, y0))
+                      or inner_point(obj.binary_mask[y0:y1, x0:x1], (x0, y0)))
+            have = [c for c in self.store.clicks if c.obj_id == obj.object_id and c.label == 1]
+            close = any(abs(c.point[0] - center[0]) <= near and abs(c.point[1] - center[1]) <= near for c in have)
+            if not close and region_count(obj.binary_mask) == 1:
+                self.store.clicks.append(ClickRecord(obj_id=obj.object_id, point=list(center), label=1,
+                                                     selected=[obj.object_id], auto=True))
+                self._apply_clicks(obj.object_id)
+                stats["sam"] += 1
+            before = int(np.count_nonzero(obj.binary_mask))
+            obj.binary_mask = fill_holes(obj.binary_mask)
+            stats["filled_px"] += int(np.count_nonzero(obj.binary_mask)) - before
+        self.store.refined = True
+        return stats
+
+    def remove_small_regions(self, obj_ids: list[str], min_area: int) -> dict:
+        """Remove the separate bits smaller than `min_area` px from these masks.
+
+        A mask made only of such bits is moved to Deleted instead (it can be restored).
+        Returns counts: {"masks": changed masks, "regions": bits removed, "px": pixels removed,
+        "deleted": IDs moved to Deleted}.
+        """
+        stats = {"masks": 0, "regions": 0, "px": 0, "deleted": []}
+        for obj_id in obj_ids:
+            obj = self.store.objects.get(obj_id)
+            if obj is None: continue
+            small, boxes = small_regions(obj.binary_mask, min_area)
+            if not boxes: continue
+            stats["regions"] += len(boxes)
+            stats["px"] += int(np.count_nonzero(small))
+            if np.array_equal(small, obj.binary_mask.astype(bool)):
+                stats["deleted"].append(obj_id)
+                continue
+            obj.binary_mask = obj.binary_mask.astype(bool) & ~small
+            stats["masks"] += 1
+        if stats["deleted"]:
+            self.delete_objects(stats["deleted"])
+        return stats
+
+    def get_export_label(self, class_name: str) -> str:
+        return self.project.label_map.get(class_name, class_name)
+
+    def set_label_rows(self, rows):
+        """Store the edited export labels. An empty label falls back to the class name."""
+        for class_name, _, label in rows or []:
+            label = str(label or "").strip()
+            if label and label != class_name:
+                self.project.label_map[class_name] = label
+            else:
+                self.project.label_map.pop(class_name, None)
+
+    @staticmethod
+    def _mask_line(mask: np.ndarray, w: int, h: int) -> str | None:
+        """YOLO segmentation coordinates of a mask, or None if it has no usable outline."""
+        contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        # One polygon per object: separate regions (e.g. merged masks) stay one instance
+        points = join_contours(contours).flatten()
+        if len(points) < 6:  # Need at least 3 points
+            return None
+        coords = []
+        for i in range(0, len(points), 2):
+            coords.append(f"{max(0, min(1, points[i] / w)):.6f}")
+            coords.append(f"{max(0, min(1, points[i + 1] / h)):.6f}")
+        return " ".join(coords)
+
+    @staticmethod
+    def _bbox_line(mask: np.ndarray, w: int, h: int) -> str | None:
+        """YOLO detection coordinates (cx cy w h) of the box around every pixel of a mask."""
+        ys, xs = np.nonzero(mask)
+        if len(xs) == 0:
+            return None
+        # Pixel edges: a mask covering columns 10..19 spans x 10 to 20
+        x1, x2 = xs.min(), xs.max() + 1
+        y1, y2 = ys.min(), ys.max() + 1
+        values = [(x1 + x2) / 2 / w, (y1 + y2) / 2 / h, (x2 - x1) / w, (y2 - y1) / h]
+        return " ".join(f"{max(0.0, min(1.0, v)):.6f}" for v in values)
+
+    def export_data(self, output_dir: str, purge: bool = False, zip_output: bool = False,
+                    formats=EXPORT_FORMATS[:1]):
+        """Export all images and annotations in the playlist as YOLO datasets.
+
+        formats: any of EXPORT_FORMATS. "mask" writes segmentation polygons, "bbox" detection
+        boxes. One format goes straight into output_dir; with both, each gets its own
+        dataset folder (output_dir/mask, output_dir/bbox), since YOLO keeps one kind per dataset.
+        """
+        formats = [f for f in EXPORT_FORMATS if f in (formats or [])]
+        if not formats:
+            return None, "Choose at least one thing to export (Mask or BBox)."
+
         # Ensure current state is saved
         if self.current_image_path:
             self.project.annotations[self.current_image_path] = self.store
-            
+
         if not self.project.annotations:
             return None, "No annotations to export."
-            
-        # Structure:
-        # output_dir/
+
+        # Structure (per dataset):
+        # dataset_dir/
         #   data.yaml
         #   images/
         #     train/
         #   labels/
         #     train/
-        
-        images_dir = os.path.join(output_dir, "images", "train")
-        labels_dir = os.path.join(output_dir, "labels", "train")
-        
         if purge:
             if os.path.exists(output_dir):
                 shutil.rmtree(output_dir)
 
-        os.makedirs(images_dir, exist_ok=True)
-        os.makedirs(labels_dir, exist_ok=True)
-        
+        dataset_dirs = {fmt: output_dir if len(formats) == 1 else os.path.join(output_dir, fmt)
+                        for fmt in formats}
+        for dataset_dir in dataset_dirs.values():
+            os.makedirs(os.path.join(dataset_dir, "images", "train"), exist_ok=True)
+            os.makedirs(os.path.join(dataset_dir, "labels", "train"), exist_ok=True)
+
         # Collect all unique class names to build map
         all_class_names = set()
         for store in self.project.annotations.values():
             for obj in store.objects.values():
-                all_class_names.add(obj.class_name)
-        
-        # Update global map (append new ones)
-        sorted_classes = sorted(list(all_class_names))
-        class_list = sorted_classes
+                all_class_names.add(self.get_export_label(obj.class_name))
+
+        class_list = sorted(all_class_names)
         class_map = {name: i for i, name in enumerate(class_list)}
-        
+        to_line = {"mask": self._mask_line, "bbox": self._bbox_line}
+
         exported_count = 0
-        
+        box_count = 0
+
         for path, store in self.project.annotations.items():
             if not store.objects:
                 continue
-                
-            # Copy image
+
             filename = os.path.basename(path)
-            dest_img_path = os.path.join(images_dir, filename)
-            shutil.copy2(path, dest_img_path)
-            
-            # Generate Label File
             label_filename = os.path.splitext(filename)[0] + ".txt"
-            dest_label_path = os.path.join(labels_dir, label_filename)
-            
-            # We need image size for normalization. 
+
+            # We need image size for normalization.
             try:
                 with Image.open(path) as img:
                     w, h = img.size
             except:
                 print(f"Could not read image size for {path}")
                 continue
-                
-            lines = []
-            for obj in store.objects.values():
-                cid = class_map.get(obj.class_name, 0)
-                
-                mask = obj.binary_mask.astype(np.uint8)
-                contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                
-                for cnt in contours:
-                    points = cnt.flatten()
-                    if len(points) < 6: continue # Need at least 3 points
-                    
-                    norm_points = []
-                    for i in range(0, len(points), 2):
-                        nx = points[i] / w
-                        ny = points[i+1] / h
-                        # Clip to 0-1
-                        nx = max(0, min(1, nx))
-                        ny = max(0, min(1, ny))
-                        norm_points.extend([f"{nx:.6f}", f"{ny:.6f}"])
-                        
-                    line = f"{cid} " + " ".join(norm_points)
-                    lines.append(line)
-            
-            with open(dest_label_path, "w") as f:
-                f.write("\n".join(lines))
-                
+
+            for fmt, dataset_dir in dataset_dirs.items():
+                shutil.copy2(path, os.path.join(dataset_dir, "images", "train", filename))
+                lines = []
+                for obj in store.objects.values():
+                    coords = to_line[fmt](obj.binary_mask, w, h)
+                    if coords is None:
+                        continue
+                    lines.append(f"{class_map[self.get_export_label(obj.class_name)]} {coords}")
+                if fmt == "bbox":
+                    box_count += len(lines)
+                with open(os.path.join(dataset_dir, "labels", "train", label_filename), "w") as f:
+                    f.write("\n".join(lines))
+
             exported_count += 1
-            
+
         # Create data.yaml
-        yaml_content = f"""names:
-{chr(10).join([f"  {i}: {name}" for i, name in enumerate(class_list)])}
-path: .
-train: images/train
-"""
-        with open(os.path.join(output_dir, "data.yaml"), "w") as f:
-            f.write(yaml_content)
-            
-        msg = f"Exported {exported_count} images to {output_dir}"
+        # yaml.safe_dump quotes names that aren't valid YAML as they are
+        for dataset_dir in dataset_dirs.values():
+            with open(os.path.join(dataset_dir, "data.yaml"), "w", encoding="utf-8") as f:
+                yaml.safe_dump(
+                    {"names": dict(enumerate(class_list)), "path": ".", "train": "images/train"},
+                    f, sort_keys=False, allow_unicode=True
+                )
+
+        kinds = " + ".join({"mask": "masks", "bbox": f"bboxes ({box_count} boxes)"}[f] for f in formats)
+        msg = f"Exported {exported_count} images ({kinds}) to {output_dir}"
+        if len(formats) > 1:
+            msg += f" in folders: {', '.join(formats)}"
         
         if zip_output:
             # Determine zip name based on project name if available
@@ -401,7 +768,11 @@ train: images/train
             "current_index": self.project.current_index,
             "prompt_history": self.project.prompt_history,
             "class_name_history": self.project.class_name_history,
-            "annotations": {}
+            "label_map": self.project.label_map,
+            "annotations": {},
+            "deleted": {}, # Deleted masks per image, kept until renumbered
+            "clicks": {}, # Refinement click history per image
+            "refined": [] # Images where Refine Masks is up to date
         }
         
         for path, store in self.project.annotations.items():
@@ -412,18 +783,25 @@ train: images/train
                 filename = os.path.basename(path)
                 new_key = os.path.join(assets_dir_name, filename)
                 
-            objects_data = {}
-            for obj_id, obj in store.objects.items():
-                objects_data[obj_id] = {
+            def objects_to_data(objects):
+                return {obj_id: {
                     "object_id": obj.object_id,
+                    "number": obj.number,
                     "score": obj.score,
                     "class_name": obj.class_name,
                     "anchor_box": obj.anchor_box,
                     "input_points": obj.input_points,
                     "input_labels": obj.input_labels,
                     "polygons": mask_to_polygons(obj.binary_mask)
-                }
-            data["annotations"][new_key] = objects_data
+                } for obj_id, obj in objects.items()}
+
+            data["annotations"][new_key] = objects_to_data(store.objects)
+            if store.deleted:
+                data["deleted"][new_key] = objects_to_data(store.deleted)
+            if store.clicks:
+                data["clicks"][new_key] = [c.model_dump() for c in store.clicks]
+            if store.refined:
+                data["refined"].append(new_key)
             
         try:
             with open(file_path, 'w') as f:
@@ -461,11 +839,15 @@ train: images/train
             playlist=loaded_playlist,
             current_index=data.get("current_index", -1),
             prompt_history=data.get("prompt_history", []),
-            class_name_history=data.get("class_name_history", [])
+            class_name_history=data.get("class_name_history", []),
+            label_map=data.get("label_map", {})
         )
         
         # Restore Annotations
         missing_files = []
+        deleted_data = data.get("deleted", {})
+        clicks_data = data.get("clicks", {})
+        refined_keys = set(data.get("refined", []))
         for rel_path, objects_data in data.get("annotations", {}).items():
             abs_path = os.path.abspath(os.path.join(base_dir, rel_path))
             store = GlobalStore(image_path=abs_path)
@@ -479,23 +861,43 @@ train: images/train
                 missing_files.append(abs_path)
                 continue
                 
-            for obj_id, obj_data in objects_data.items():
-                # Reconstruct mask
-                polygons = obj_data.get("polygons", [])
-                mask = polygons_to_mask(polygons, w, h)
-                
-                obj = ObjectState(
-                    object_id=obj_data["object_id"],
-                    score=obj_data["score"],
-                    class_name=obj_data["class_name"],
-                    anchor_box=obj_data["anchor_box"],
-                    binary_mask=mask,
-                    initial_mask=mask.copy(), # Assume loaded state is initial
-                    input_points=obj_data.get("input_points", []),
-                    input_labels=obj_data.get("input_labels", [])
-                )
-                store.objects[obj_id] = obj
-                
+            def data_to_objects(objects_data):
+                objects = {}
+                for obj_id, obj_data in objects_data.items():
+                    # Reconstruct mask
+                    polygons = obj_data.get("polygons", [])
+                    mask = polygons_to_mask(polygons, w, h)
+
+                    objects[obj_id] = ObjectState(
+                        object_id=obj_data["object_id"],
+                        number=obj_data.get("number", 0),
+                        score=obj_data["score"],
+                        class_name=obj_data["class_name"],
+                        anchor_box=obj_data["anchor_box"],
+                        binary_mask=mask,
+                        initial_mask=mask.copy(), # Assume loaded state is initial
+                        input_points=obj_data.get("input_points", []),
+                        input_labels=obj_data.get("input_labels", [])
+                    )
+                return objects
+
+            store.objects = data_to_objects(objects_data)
+            store.deleted = data_to_objects(deleted_data.get(rel_path, {}))
+            store.refined = rel_path in refined_keys
+            if rel_path in clicks_data:
+                store.clicks = [ClickRecord(**c) for c in clicks_data[rel_path]]
+            else:
+                # Projects saved before the history existed: one entry per saved point
+                store.clicks = [
+                    ClickRecord(obj_id=obj.object_id, point=list(pt), label=lbl, selected=[obj.object_id])
+                    for obj in [*store.objects.values(), *store.deleted.values()]
+                    for pt, lbl in zip(obj.input_points, obj.input_labels)
+                ]
+            # Projects saved before numbering existed: number in saved order
+            if any(obj.number == 0 for obj in store.objects.values()):
+                for number, obj in enumerate(store.objects.values(), start=1):
+                    obj.number = number
+
             self.project.annotations[abs_path] = store
             
         # Load current image

@@ -3,6 +3,116 @@ import torch
 import matplotlib
 from PIL import Image, ImageDraw
 
+def mask_bbox(mask):
+    """(y0, y1, x0, x1) around the mask's pixels (end exclusive), or None if it's empty.
+    Much faster than np.nonzero on a whole image."""
+    rows = np.flatnonzero(mask.any(axis=1))
+    if len(rows) == 0: return None
+    cols = np.flatnonzero(mask[rows[0]:rows[-1] + 1].any(axis=0))
+    return int(rows[0]), int(rows[-1]) + 1, int(cols[0]), int(cols[-1]) + 1
+
+def mask_box_xyxy(mask):
+    """[x0, y0, x1, y1] around the mask's pixels (end exclusive), as SAM3 box prompts take, or None."""
+    box = mask_bbox(mask)
+    if box is None: return None
+    y0, y1, x0, x1 = box
+    return [x0, y0, x1, y1]
+
+def mask_iou(a: np.ndarray, b: np.ndarray) -> float:
+    """Intersection over union of two masks, compared only inside their joint box."""
+    ba, bb = mask_bbox(a), mask_bbox(b)
+    if ba is None or bb is None: return 0.0
+    if ba[0] >= bb[1] or bb[0] >= ba[1] or ba[2] >= bb[3] or bb[2] >= ba[3]: return 0.0
+    y0, y1, x0, x1 = min(ba[0], bb[0]), max(ba[1], bb[1]), min(ba[2], bb[2]), max(ba[3], bb[3])
+    a, b = a[y0:y1, x0:x1].astype(bool), b[y0:y1, x0:x1].astype(bool)
+    union = int(np.count_nonzero(a | b))
+    return int(np.count_nonzero(a & b)) / union if union else 0.0
+
+def fill_holes(mask: np.ndarray) -> np.ndarray:
+    """Morphological clean-up of a mask: closing (fills thin gaps and pits), then
+    filling every hole enclosed by the mask. The kernel scales with the mask's size."""
+    import cv2
+    box = mask_bbox(mask)
+    if box is None: return mask
+    y0, y1, x0, x1 = box
+    area = int(np.count_nonzero(mask[y0:y1, x0:x1]))
+    k = int(np.clip(round(np.sqrt(area) * 0.03), 3, 11)) | 1  # odd, 3..11 px
+    pad = k + 1
+    crop = np.pad(mask[y0:y1, x0:x1].astype(np.uint8), pad)
+    crop = cv2.morphologyEx(crop, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    # Holes: background not reachable from the border
+    outside = crop.copy()
+    cv2.floodFill(outside, np.zeros((crop.shape[0] + 2, crop.shape[1] + 2), np.uint8), (0, 0), 1)
+    crop = (crop | (outside == 0)).astype(bool)[pad:-pad, pad:-pad]
+    out = mask.astype(bool).copy()
+    out[y0:y1, x0:x1] |= crop
+    return out
+
+def region_count(mask: np.ndarray, min_share: float = 0.05) -> int:
+    """Number of separate regions holding at least `min_share` of the mask's pixels."""
+    import cv2
+    box = mask_bbox(mask)
+    if box is None: return 0
+    y0, y1, x0, x1 = box
+    n, _, stats, _ = cv2.connectedComponentsWithStats(mask[y0:y1, x0:x1].astype(np.uint8), connectivity=8)
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    return int((areas >= areas.sum() * min_share).sum())
+
+def small_regions(mask: np.ndarray, min_area: int) -> tuple[np.ndarray, list[tuple[int, int, int, int]]]:
+    """The separate regions of a mask smaller than `min_area` px (8-connected).
+
+    Returns (bool mask of those regions, their boxes as (x0, y0, x1, y1), end exclusive)."""
+    import cv2
+    out = np.zeros(mask.shape, dtype=bool)
+    box = mask_bbox(mask)
+    if box is None or min_area <= 0: return out, []
+    y0, y1, x0, x1 = box
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(mask[y0:y1, x0:x1].astype(np.uint8), connectivity=8)
+    small = np.flatnonzero(stats[:, cv2.CC_STAT_AREA] < min_area)
+    small = small[small > 0]  # 0 is the background
+    if len(small) == 0: return out, []
+    out[y0:y1, x0:x1] = np.isin(labels, small)
+    boxes = [(x0 + int(stats[i, cv2.CC_STAT_LEFT]), y0 + int(stats[i, cv2.CC_STAT_TOP]),
+              x0 + int(stats[i, cv2.CC_STAT_LEFT] + stats[i, cv2.CC_STAT_WIDTH]),
+              y0 + int(stats[i, cv2.CC_STAT_TOP] + stats[i, cv2.CC_STAT_HEIGHT])) for i in small]
+    return out, boxes
+
+def join_contours(contours) -> np.ndarray:
+    """Join the outlines of a mask's separate regions into one polygon (N x 2).
+
+    YOLO labels have one polygon per instance, so regions of one object are linked by
+    zero-width bridges between their closest points, each walked out and back. Regions are
+    chained from the largest one, each to the nearest one left.
+    """
+    rings = [np.asarray(c).reshape(-1, 2) for c in contours]
+    rings = [r for r in rings if len(r) >= 3]
+    if not rings: return np.zeros((0, 2), dtype=np.int32)
+    if len(rings) == 1: return rings[0]
+
+    def closest(a, b):
+        d = ((a[:, None, :].astype(np.int64) - b[None, :, :]) ** 2).sum(-1)
+        i, j = np.unravel_index(d.argmin(), d.shape)
+        return int(i), int(j), int(d[i, j])
+
+    import cv2
+    rest = sorted(rings, key=lambda r: -abs(cv2.contourArea(r.astype(np.float32))))
+    chain = [rest.pop(0)]
+    links = [] # (exit index in chain[k], entry index in chain[k + 1])
+    while rest:
+        best = min(range(len(rest)), key=lambda n: closest(chain[-1], rest[n])[2])
+        i, j, _ = closest(chain[-1], rest[best])
+        links.append((i, j))
+        chain.append(rest.pop(best))
+
+    def walk(k, entry):
+        ring = np.roll(chain[k], -entry, axis=0) # starts at the entry point
+        if k == len(chain) - 1:
+            return [ring, ring[:1]]
+        exit = (links[k][0] - entry) % len(ring)
+        return [ring[:exit + 1], *walk(k + 1, links[k][1]), ring[exit:], ring[:1]]
+
+    return np.concatenate(walk(0, links[0][0]))
+
 def apply_mask_overlay(base_image, mask_data, opacity=0.5):
     """Draws segmentation masks on top of an image."""
     if isinstance(base_image, np.ndarray):
