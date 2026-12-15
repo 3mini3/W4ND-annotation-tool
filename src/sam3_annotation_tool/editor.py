@@ -406,8 +406,8 @@ def on_refine_masks(selected_ids, progress=gr.Progress()):
 
 def on_find_similar(selected_ids, use_deleted):
     """Find Similar: the selected masks are SAM3 exemplars; new look-alikes are added and selected."""
-    from . import inference, molmo
-    if molmo.is_molmo(inference.TEXT_MODEL):
+    from . import inference
+    if inference.TEXT_MODEL != "sam3":
         raise gr.Error(f"Find Similar uses SAM3's exemplars; the app was started with --model {inference.TEXT_MODEL}.")
     if not selected_ids: raise gr.Error("Select one or more masks to use as examples.")
     n_neg = len(controller.store.deleted) if use_deleted else 0

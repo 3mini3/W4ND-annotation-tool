@@ -1,11 +1,14 @@
 import argparse
+import base64
+import io
+import json
 import gradio as gr
 import numpy as np
 import os
 import glob
 from PIL import Image, ImageDraw, ImageFont
 from src.sam3_annotation_tool.theme import CustomBlueTheme
-from src.sam3_annotation_tool.controller import controller
+from src.sam3_annotation_tool.controller import controller, last_project
 from src.sam3_annotation_tool.inference import load_models
 from src.sam3_annotation_tool import presets
 from src.sam3_annotation_tool.utils import apply_mask_overlay, get_bbox_from_mask
@@ -14,17 +17,29 @@ from src.sam3_annotation_tool.view_helpers import (
     delete_checked_boxes, on_upload, on_input_image_select, undo_last_click,
     on_crop_dataframe_change, format_crop_box, POINT_EFFECTS
 )
-from src.sam3_annotation_tool import editor, labeler, molmo
+from src.sam3_annotation_tool import editor, labeler, molmo, nanobanana
 from src.sam3_annotation_tool.schemas import PointClick
 
 # Dynamically load example images from the example_img folder
 EXAMPLE_IMAGES = sorted(glob.glob("example_img/*.jpg") + glob.glob("example_img/*.png") + glob.glob("example_img/*.jpeg"))
 
+APP_NAME = "W4ND Annotation Tool"
+ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.png")
+
+def header_html():
+    """App name with the icon, embedded small (the file itself is 512 px)."""
+    buf = io.BytesIO()
+    with Image.open(ICON_PATH) as icon:
+        icon.resize((112, 112), Image.LANCZOS).save(buf, "PNG")
+    src = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    return f'<div class="app-header"><img src="{src}" alt=""><h1>{APP_NAME}</h1></div>'
+
 # Text-prompt model, fixed at startup: python app.py --model molmo3-8b-4bit (or SAM3_MODEL=...)
-_parser = argparse.ArgumentParser(description="SAM3 annotation tool")
-_parser.add_argument("--model", default=os.environ.get("SAM3_MODEL", molmo.SAM3), choices=molmo.MODEL_CHOICES,
-                     help="Model for text prompts and presets. Molmo3 choices keep only SAM3's tracker "
-                          "(clicks, points, Refine Masks). Default: sam3")
+_parser = argparse.ArgumentParser(description=APP_NAME)
+_parser.add_argument("--model", default=os.environ.get("SAM3_MODEL", molmo.SAM3), choices=[*molmo.MODEL_CHOICES, nanobanana.NAME],
+                     help="Model for text prompts and presets. Molmo3 and nanobanana3 choices keep only SAM3's "
+                          "tracker (clicks, points, Refine Masks). nanobanana3 calls the paid Gemini API "
+                          "(needs GEMINI_API_KEY; images are sent to Google). Default: sam3")
 ARGS, _ = _parser.parse_known_args()
 
 # Load models immediately on startup
@@ -63,10 +78,12 @@ def run_inference_step1(clean_image, text_prompt, boxes, labels, class_name_over
                 gr.Warning(f"{expected - len(candidates)} point(s) gave no mask (outside the crop area?).")
             if text_prompt or boxes or preset_name:
                 gr.Info("Only the points were used for this run.")
-            if molmo.is_molmo(model):
+            if model != molmo.SAM3:
                 gr.Info("Points are segmented with SAM3.")
         elif preset_name:
             items = presets.get_preset(preset_name)
+            if nanobanana.is_nanobanana(model):
+                gr.Info(f"{model}: {len(items)} paid API call(s) for this preset (images are sent to Google).")
             candidates = controller.search_preset(items, crop_box)
             found_classes = {cand.class_name for cand in candidates}
             missing = [item.label for item in items if item.label not in found_classes]
@@ -75,7 +92,7 @@ def run_inference_step1(clean_image, text_prompt, boxes, labels, class_name_over
             if boxes:
                 gr.Warning("Added boxes are not used when running a preset.")
         else:
-            if molmo.is_molmo(model):
+            if model != molmo.SAM3:
                 if not text_prompt:
                     raise gr.Error(f"{model} needs a text prompt (boxes only work with SAM3).")
                 if boxes:
@@ -139,7 +156,9 @@ def export_results(output_path, export_type="YOLO", zip_output=False, label_rows
 
 custom_css="""
 #col-container { margin: 0 auto; max-width: 1400px; }
-#main-title h1 { font-size: 2.1em !important; }
+.app-header { display: flex; align-items: center; gap: 12px; }
+.app-header img { width: 56px; height: 56px; }
+#main-title h1 { font-size: 2.1em !important; font-weight: 700; margin: 0; }
 #input_image { position: relative; overflow: hidden; }
 #input_image button, #input_image img, #input_image canvas { cursor: crosshair !important; }
 .zoom-image img { transition: transform 0.1s ease-out; }
@@ -223,8 +242,22 @@ thead th:first-child input[type="checkbox"] { display: none !important; }
 .panel-title { font-weight: 600; font-size: 0.85em; margin: 0 0 4px 0; }
 .panel-title p { margin: 0 !important; }
 #mask-panel { padding: 6px !important; gap: 4px !important; }
-/* Score / duplicate sliders: one compact line each */
-.mask-tool-row .block { padding: 2px 8px !important; }
+/* Score / duplicate sliders: one compact line each (no scrollbar on the right) */
+.mask-tool-row .block { padding: 2px 8px 6px !important; overflow: hidden !important; }
+.mask-tool-row button { border-radius: 8px !important; }
+/* Titles in the side panels never need a scrollbar of their own */
+#editor-side .panel-title { overflow: hidden !important; }
+/* Include / Exclude: a bit larger, only the radio circles are green and red */
+#click-mode label { font-size: 1em !important; padding: 6px 10px !important; border-radius: 8px !important;
+                    white-space: nowrap !important; flex: 1 1 0 !important; }
+#click-mode label span { font-size: 1em !important; font-weight: 600 !important; white-space: nowrap !important; }
+#click-mode, #click-mode .wrap { overflow: hidden !important; }
+#click-mode label input { width: 18px !important; height: 18px !important; }
+#click-mode label:nth-child(1) input { border: 2px solid #22c55e !important; background-color: rgba(34, 197, 94, 0.25) !important; }
+#click-mode label:nth-child(2) input { border: 2px solid #ef4444 !important; background-color: rgba(239, 68, 68, 0.25) !important; }
+#click-mode label:nth-child(1) input:checked { background-color: #22c55e !important; }
+#click-mode label:nth-child(2) input:checked { background-color: #ef4444 !important; }
+#delete-selected-btn { color: #f87171 !important; font-weight: 600 !important; }
 .mask-tool-row .head { margin-bottom: 0 !important; }
 .mask-tool-row .reset-button, .mask-tool-row .min_value, .mask-tool-row .max_value { display: none !important; }
 .mask-tool-row label span { font-size: 12px !important; padding: 0 !important; }
@@ -232,7 +265,6 @@ thead th:first-child input[type="checkbox"] { display: none !important; }
 #mask-list { max-height: 260px !important; overflow-y: auto !important; }
 #label-btns button { font-size: 0.8em !important; }
 #click-mode .wrap { flex-wrap: nowrap !important; gap: 4px !important; }
-#click-mode label { padding: 2px 8px !important; }
 #mask-list label { padding: 2px 6px !important; font-size: 0.85em !important; }
 
 /* Click history */
@@ -787,7 +819,7 @@ function setupInteractions() {
 }
 """
 
-with gr.Blocks() as demo:
+with gr.Blocks(title=APP_NAME) as demo:
     gr.HTML(f"<style>{custom_css}</style>")
 
     
@@ -805,15 +837,18 @@ with gr.Blocks() as demo:
     status_box = gr.Textbox(visible=False)
     
     with gr.Column(elem_id="col-container"):
-        gr.Markdown("# **GP-engineering's SAM3 Annotator**", elem_id="main-title")
+        gr.HTML(header_html(), elem_id="main-title")
         
         with gr.Tabs(elem_classes=["main-tabs"]) as tabs:
             # --- SCREEN 0: SETUP ---
             with gr.TabItem("Setup", id=0) as setup_screen:
                 with gr.Tabs():
                     with gr.TabItem("New Project"):
+                        # Resume the project saved or loaded last, in one click
+                        load_last_btn = gr.Button("⏮ Load Last Project", variant="secondary", interactive=False,
+                                                  elem_id="load-last-project-btn")
                         gr.Markdown("### Select Data Source")
-                        
+
                         with gr.Row():
                             with gr.Column():
                                 gr.Markdown("#### Batch (Folder)")
@@ -827,12 +862,13 @@ with gr.Blocks() as demo:
                                     type="filepath",
                                     height=400
                                 )
-                                if EXAMPLE_IMAGES:
-                                    gr.Examples(
-                                        examples=EXAMPLE_IMAGES,
-                                        inputs=single_image_input
-                                    )
-                        
+                        # Under both columns (folder and single image), not under the single image only
+                        if EXAMPLE_IMAGES:
+                            gr.Examples(
+                                examples=EXAMPLE_IMAGES,
+                                inputs=single_image_input
+                            )
+
                         gr.Markdown("### Project Details")
                         new_project_name = gr.Textbox(label="Project Name", placeholder="Enter a name for your new project")
                         start_btn = gr.Button("Start Annotation", variant="primary", interactive=False)
@@ -883,6 +919,26 @@ with gr.Blocks() as demo:
                     once_cb = gr.Checkbox(label="Only this time", value=False, scale=0, min_width=120,
                                           elem_id="prompt-once")
                     run_btn = gr.Button("Run Inference", variant="primary", scale=1)
+
+                if nanobanana.is_nanobanana(ARGS.model):
+                    with gr.Accordion("Gemini API key (Nano Banana 3)", open=not nanobanana.api_key()):
+                        key_state = gr.Markdown(nanobanana.key_status())
+                        with gr.Row():
+                            key_input = gr.Textbox(label="API key (Google AI Studio)", type="password",
+                                                   placeholder="Paste the key; it is saved on this computer",
+                                                   scale=4)
+                            key_save_btn = gr.Button("Save key", variant="primary", scale=1)
+                            key_delete_btn = gr.Button("Delete saved key", scale=1)
+
+                        def _save_key(key):
+                            try:
+                                return nanobanana.save_api_key(key), ""
+                            except ValueError as e:
+                                raise gr.Error(str(e))
+
+                        key_save_btn.click(_save_key, inputs=key_input, outputs=[key_state, key_input],
+                                           show_progress="hidden")
+                        key_delete_btn.click(nanobanana.delete_api_key, outputs=key_state, show_progress="hidden")
 
                 # Presets (Full Width)
                 preset_dropdown = gr.Dropdown(
@@ -999,13 +1055,13 @@ with gr.Blocks() as demo:
                                                  elem_id="editor-undo-btn", elem_classes="undo-click-btn")
 
                         with gr.Group(elem_id="mask-panel"):
-                            gr.Markdown("Masks", elem_classes="panel-title")
+                            gr.Markdown("Mask Selection", elem_classes="panel-title")
                             with gr.Row():
                                 select_all_btn = gr.Button("Select All", size="sm", variant="secondary", min_width=0)
                                 deselect_all_btn = gr.Button("Deselect All", size="sm", variant="secondary", min_width=0)
                             with gr.Row():
-                                delete_btn = gr.Button("Delete Selected", size="sm", variant="stop", min_width=0, elem_id="delete-selected-btn")
-                                revert_btn = gr.Button("Revert Selected", size="sm", variant="secondary", min_width=0)
+                                delete_btn = gr.Button("🗑 Delete Selected", size="sm", variant="stop", min_width=0, elem_id="delete-selected-btn")
+                                revert_btn = gr.Button("↩ Revert Selected", size="sm", variant="secondary", min_width=0)
                             # The selected masks are SAM3 exemplars: find more of the same on this image
                             with gr.Row(equal_height=True):
                                 find_similar_btn = gr.Button("🔍 Find Similar", size="sm", variant="secondary",
@@ -1021,14 +1077,14 @@ with gr.Blocks() as demo:
                                 container=False,
                                 elem_id="mask-list"
                             )
-                            gr.Markdown("Select by classes", elem_classes="panel-title")
+                            gr.Markdown("Select by", elem_classes="panel-title")
                             # Ticking a class adds its masks to the selection, unticking removes them
                             class_select = gr.CheckboxGroup(choices=[], value=[], interactive=True, show_label=False,
                                                             container=False, elem_id="class-select")
                             with gr.Row(elem_classes="mask-tool-row", equal_height=True):
-                                score_slider = gr.Slider(0, 1, value=0.5, step=0.05, label="Score ≤",
+                                score_slider = gr.Slider(0, 1, value=0.5, step=0.05, label="Confidence (0~1)",
                                                          scale=3, min_width=0)
-                                select_score_btn = gr.Button("Select", size="sm", variant="secondary",
+                                select_score_btn = gr.Button("Select low confs", size="sm", variant="secondary",
                                                              scale=1, min_width=0)
                             with gr.Row(elem_classes="mask-tool-row", equal_height=True):
                                 iou_slider = gr.Slider(0.3, 1, value=0.8, step=0.05, label="Duplicate IoU ≥",
@@ -1264,6 +1320,18 @@ with gr.Blocks() as demo:
         inputs=[],
         outputs=[project_dropdown]
     )
+
+    # Load Last Project: the project saved or loaded last (auto-saves count), straight to the Input tab
+    load_last_btn.click(
+        fn=lambda: on_load_project(last_project("saved_projects")),
+        inputs=[],
+        outputs=[project_status, tabs, img_input, st_clean_input_image, st_boxes, st_labels, st_pending_point, nav_status, st_crop_box, crop_list_display, click_effect, export_status_display, txt_prompt, txt_class_name, st_points]
+    )
+
+    def last_project_button():
+        name = last_project("saved_projects")
+        if not name: return gr.update(value="⏮ Load Last Project", interactive=False)
+        return gr.update(value=f"⏮ Load Last Project ({os.path.splitext(name)[0]})", interactive=True)
     
     # Delete Project Logic
     def on_delete_click(filename):
@@ -1370,6 +1438,7 @@ with gr.Blocks() as demo:
     
     # Init project list on load
     demo.load(fn=lambda: gr.update(choices=list_projects()), inputs=[], outputs=[project_dropdown])
+    demo.load(fn=last_project_button, inputs=[], outputs=[load_last_btn])
     
     def start_session(project_name):
         if not controller.project.playlist:
@@ -1896,8 +1965,10 @@ with gr.Blocks() as demo:
     # Remember label edits even if the user leaves the tab without exporting
     label_table.input(fn=controller.set_label_rows, inputs=[label_table], outputs=[])
 
-    # Load JS
+    # Load JS. Gradio 6.0.2 leaves the browser tab without the title, so set it here too
     demo.load(None, None, None, js=custom_js)
+    demo.load(None, None, None, js=f"() => {{ document.title = {json.dumps(APP_NAME)}; }}")
 
 if __name__ == "__main__":
-    demo.launch(css=custom_css, theme=app_theme, ssr_mode=False, mcp_server=False, show_error=True)
+    demo.launch(css=custom_css, theme=app_theme, ssr_mode=False, mcp_server=False, show_error=True,
+                favicon_path=ICON_PATH)

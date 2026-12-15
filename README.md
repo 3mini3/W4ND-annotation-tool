@@ -1,143 +1,207 @@
-# SAM3 Annotation Tool
+<div align="center">
 
-GP's interactive Gradio app to generate train datasets with annotations for one or multiple images using SAM3.
+<img src="assets/icon.png" alt="W4ND icon" width="140">
 
-[![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces-blue)](https://huggingface.co/spaces/gp187/sam3-annotation-tool)
+# W4ND Annotation Tool
 
-https://github.com/user-attachments/assets/b34d1784-6013-45ee-99e8-c99be51cabe3
+**Describe it, click it, fix it, export it.**<br>
+Build segmentation and detection datasets with the model that suits your images:<br>
+**SAM3**, **Molmo3** or **Nano Banana 3**.
 
-This was a big exploration of how to vibe-code my way through such a project. So give the tool some slack if you're trying to make some changes to it :)
+[![License](https://img.shields.io/badge/code-Apache%202.0-blue)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![Gradio](https://img.shields.io/badge/UI-Gradio%206-F97316?logo=gradio&logoColor=white)](https://www.gradio.app/)
+[![uv](https://img.shields.io/badge/packages-uv-DE5FE9)](https://docs.astral.sh/uv/)
+
+[Models](#choose-your-model) · [Quickstart](#quickstart) · [Workflow](#workflow) · [Shortcuts](#shortcuts) · [Privacy](#privacy-and-api-keys) · [License](#license)
+
+<img src="docs/editor.jpg" alt="The W4ND editor with segmented sheep" width="900">
+
+</div>
+
+## Not just SAM3
+
+W4ND finds objects from a text prompt with the model you pick at startup. Whichever you choose, the rest of the tool stays the same: the SAM3 tracker handles click refinement, and the editor, labels and export work on the masks.
+
+### Choose your model
+
+| | **SAM3** | **Molmo3** | **Nano Banana 3** |
+|---|---|---|---|
+| Start with | `--model sam3` (default) | `--model molmo3-8b-4bit` and others | `--model nanobanana3` |
+| Runs | On your computer | On your computer | Google's Gemini API |
+| Cost | Free | Free | **Paid, per call** |
+| Images leave your computer | No | No | **Yes, sent to Google** |
+| Prompt style | Short noun phrases ("sheep") | Words or descriptions | Words or descriptions ("the sheep facing left") |
+| Box prompts, Find Similar | ✅ | — | — |
+| Point prompts, click refinement | ✅ | ✅ (SAM3 tracker) | ✅ (SAM3 tracker) |
+
+<details>
+<summary><b>Molmo3 sizes and GPU memory</b></summary>
+
+| `--model` | Downloaded once | GPU memory |
+|---|---|---|
+| `molmo3-8b-4bit` | 34.8 GB | ~7 GB |
+| `molmo3-4b-8bit` | 19.5 GB | ~5 GB |
+| `molmo3-4b-4bit` | 19.5 GB | ~3.5 GB |
+| `molmo3-4b` | 19.5 GB | ~16 GB |
+| `molmo3-8b` | 34.8 GB | ~24 GB |
+
+For comparison, `sam3` uses about 5 GB. The 4-bit and 8-bit versions need an NVIDIA GPU. They are saved in `local_models/` after the first start, so later starts are faster.
+
+If the GPU has no room left, the SAM3 tracker runs on the CPU. If you have memory to spare, set `MOLMO_MAX_CROPS=8` (default 4) to let Molmo3 look at the image in more detail.
+
+</details>
+
+<details>
+<summary><b>How Nano Banana 3 makes masks</b></summary>
+
+Nano Banana 3 is an image model, not a segmentation model. W4ND asks it to split the image into layers and turns each layer's transparency into masks. Objects that touch can end up in one mask: split them by refining with clicks in the editor.
+
+A preset makes one paid call per prompt. Temporary errors are retried.
+
+</details>
 
 ## Features
 
-*   **Generate masks using prompts, input boxes or a combination**
-*   **Discard masks that are not relevant**
-*   **Finetune masks using point refinement**
-*   **Export dataset zipped or unzipped, zipped uploads directly to cvat**
-
-## Extra
-*   **Zoom and move around higher res images**
-*   **Define cropped area to increase SAM3 inference resolution**
-*   **Append masks from multiple SAM inference calls per image**
-*   **Save&load progress when working with larger amount of images**
+- **Prompt in several ways:** text, boxes, points, or a preset that runs several prompts at once.
+- **Crop before inference** to pick up small objects in large images.
+- **Refine with clicks:** include or exclude areas, with undo and a click history.
+- **Find Similar:** use good masks as examples to find more of the same (SAM3).
+- **Clean up quickly:** select masks by class, low confidence or overlap, and remove small stray regions.
+- **Fix labels from the keyboard**, and merge an object that was split into pieces.
+- **Work in batches:** load a folder, step through it, and resume the last project in one click.
+- **Export to YOLO** as segmentation masks, bounding boxes or both, optionally zipped.
 
 ## Quickstart
 
-### Prerequisites
+You need [`uv`](https://docs.astral.sh/uv/getting-started/installation/) and a Hugging Face account. An NVIDIA GPU is strongly recommended.
 
-1.  **Install `uv`**
-    This project uses `uv` for fast Python package management.
-    
-    **Linux/macOS:**
-    ```bash
-    curl -LsSf https://astral.sh/uv/install.sh | sh
-    ```
-    
-    **Windows:**
-    ```powershell
-    powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-    ```
+**1. Get access to SAM3.** Every model choice uses the SAM3 tracker, so this is always required. Request access on the [facebook/sam3](https://huggingface.co/facebook/sam3) page, then create a [token](https://huggingface.co/settings/tokens) with read permission.
 
-2.  **Hugging Face Token**
-    The SAM3 model (`facebook/sam3`) is hosted on Hugging Face and may be gated. You need an access token to download it.
-    
-    1.  Create a Hugging Face account if you don't have one.
-    2.  **Request Access**: Visit the [facebook/sam3 model card](https://huggingface.co/facebook/sam3) and accept the license terms to request access. You must do this before the model can be downloaded.
-    3.  Go to [Settings > Access Tokens](https://huggingface.co/settings/tokens).
-    4.  Create a new token with **Read** permissions. You only need read access to the SAM3 repository.
+**2. Install.**
 
-### Installation & Running
+```bash
+git clone https://github.com/3mini3/W4ND-annotation-tool.git
+cd W4ND-annotation-tool
+uv sync --extra cuda
+```
 
-1.  **Clone the repository**
-    ```bash
-    git clone https://github.com/G-Paris/sam3-annotation-tool.git
-    cd sam3-annotation-tool
-    ```
+Without an NVIDIA GPU, use `uv sync` and leave out `--extra cuda` in the commands below.
 
-2.  **Install dependencies**
-    Use `uv` to sync the project environment:
-    ```bash
-    # Create virtual environment and install dependencies from uv.lock
-    uv sync
-    ```
+**3. Set your Hugging Face token.**
 
-    **NVIDIA GPU (Windows/Linux):** Install the CUDA 12.8 builds of PyTorch instead:
-    ```bash
-    uv sync --extra cuda
-    ```
-    An NVIDIA driver compatible with CUDA 12.8 is required. A separate CUDA Toolkit installation is not needed.
-    Keep the extra enabled when running the app so `uv` preserves the CUDA packages:
-    ```bash
-    uv run --extra cuda app.py
-    ```
-    Verify GPU access:
-    ```bash
-    uv run --extra cuda python -c "import torch; print(torch.__version__); print('CUDA:', torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
-    ```
-    The app automatically selects CUDA when it is available.
+```powershell
+# Windows (PowerShell)
+$env:HF_TOKEN = "hf_..."
+```
 
-3.  **Run the Application**
-    Use `uv run` to start the app.
+```bash
+# Linux / macOS
+export HF_TOKEN="hf_..."
+```
 
-    You must provide your Hugging Face token (with access to `facebook/sam3`).
+**4. Start W4ND** with the model you want, then open <http://127.0.0.1:7860>.
 
-    **Linux/macOS:**
-    ```bash
-    export HF_TOKEN="hf_..." 
-    uv run app.py
-    ```
+```bash
+# SAM3
+uv run --extra cuda app.py
 
-    **Windows (PowerShell):**
-    ```powershell
-    $env:HF_TOKEN="hf_..."
-    uv run app.py
-    ```
+# Molmo3
+uv run --extra cuda app.py --model molmo3-8b-4bit
 
-    *Tip: You can also create a `.env` file (not committed) to store your token.*
+# Nano Banana 3 (paid API, see "Privacy and API keys")
+uv run --extra cuda --extra nanobanana app.py --model nanobanana3
+```
 
-    **Text prompts with Molmo3 (optional):** choose the model for text prompts and presets at startup.
-    ```powershell
-    uv run app.py --model molmo3-8b-4bit
-    ```
-    | `--model` | Weights downloaded once (fp32, from `allenai/Molmo3-*`) | GPU memory |
-    |---|---|---|
-    | `sam3` (default) | — | ~5 GB |
-    | `molmo3-8b-4bit` | 34.8 GB | ~7 GB |
-    | `molmo3-4b-8bit` | 19.5 GB | ~5 GB |
-    | `molmo3-4b-4bit` | 19.5 GB | ~3.5 GB |
-    | `molmo3-4b` / `molmo3-8b` (bf16) | 19.5 / 34.8 GB | ~16 / 24 GB |
+The first start downloads the model weights. The `SAM3_MODEL` environment variable sets the default for `--model`; despite its name, it accepts every choice above.
 
-    With a Molmo3 model, SAM3's text model is not loaded. The SAM3 tracker still handles click refinement, point prompts and Refine Masks; it runs on the CPU when the GPU has no room left. Added boxes only work with SAM3. You can also set the model with the `SAM3_MODEL` environment variable.
+<details>
+<summary><b>Check that PyTorch sees your GPU</b></summary>
 
-4.  **Access the Interface**
-    Once the application starts, open your browser and navigate to the local URL provided in the terminal (typically `http://127.0.0.1:7860`).
+```bash
+uv run --extra cuda python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
 
-## License & Legal Disclaimer
+The `cuda` extra installs PyTorch built for CUDA 12.8. You need a compatible NVIDIA driver, but not the CUDA Toolkit.
 
-**This Tool (The Code): Apache License 2.0**
-The source code of this annotation tool (UI, wrapper logic, data management) is licensed under the [Apache License 2.0](LICENSE). You are free to use, modify, and distribute this software for commercial and non-commercial purposes, provided you include the original license.
+</details>
 
-**The Model (SAM 3): Meta Custom License**
-This tool uses the **Segment Anything Model 3 (SAM 3)** by Meta. The model weights and core SAM 3 definitions are subject to **Meta's Custom License**, which may have different restrictions (especially regarding commercial use or redistributing the weights).
+## Workflow
 
-*   **We do NOT bundle SAM 3 weights** in this repository.
-*   The model is downloaded automatically from Hugging Face (`facebook/sam3`) using your access token.
-*   By using this tool, you agree to comply with Meta's license terms for SAM 3.
+| Step | What you do |
+|---|---|
+| **1. Setup** | Open a folder or a single image and name the project, or load a saved one. |
+| **2. Input** | Enter a prompt, draw boxes, place points or pick a preset, then **Run Inference**. |
+| **3. Editor** | Delete wrong masks, refine the rest with clicks, and find anything that was missed. |
+| **4. Labels** | Correct class names and merge split objects. |
+| **5. Export** | Rename or combine classes and write the YOLO dataset. |
 
-**Please review the separate license terms for SAM 3 explicitly on their [Hugging Face Model Card](https://huggingface.co/facebook/sam3).**
+| Input | Labels |
+|---|---|
+| <img src="docs/input.jpg" alt="Input tab with a text prompt"> | <img src="docs/labels.jpg" alt="Labels tab with every mask named"> |
 
-## Project Structure
+> [!WARNING]
+> Export deletes what is already in the output folder before it writes the new dataset.
 
-- `app.py`: Main Gradio application entry point and UI definition.
-- `src/sam3_annotation_tool/`: Source code for the application logic.
-  - `controller.py`: Manages application state and business logic.
-  - `inference.py`: Handles model loading and inference (SAM3).
-  - `schemas.py`: Pydantic data models for type safety.
-  - `view_helpers.py`: UI-specific helper functions and event handlers.
-  - `dataset_manager.py`: YOLO dataset export and management.
-  - `theme.py`: Custom UI theme.
-  - `utils.py`: General helper functions for image processing.
-- `scripts/`: Utility scripts for dataset operations (cleanup, verification, analysis).
-- `tests/`: Unit and integration tests.
-- `pyproject.toml`: Project configuration and dependencies.
-- `uv.lock`: Locked dependency versions for reproducibility.
+Classes from the whole project are written to `data.yaml`, including those with no objects, so the dataset matches a CVAT project with the same labels. COCO export is not supported yet.
+
+## Shortcuts
+
+| Key or action | Where | Effect |
+|---|---|---|
+| `←` / `→` | Editor, Labels | Previous / next mask |
+| `1`–`9` | Labels | Give the selected masks that label |
+| `M` | Labels | Merge the selected masks |
+| `Shift` + click | Labels | Merge a piece into the selected mask |
+| Left click | Editor | Refine the mask: include or exclude, as selected |
+| Right click | Editor | Refine with the opposite of the selected mode |
+| Right click | Labels | Apply the last used label |
+| `Delete` | Editor, Labels | Delete the selected masks |
+| `Ctrl` + `Z` | Input, Editor | Undo the last click |
+| `Ctrl` + `Z` | Labels | Undo the last merge |
+| Mouse wheel, drag | Images | Zoom, move |
+
+## Privacy and API keys
+
+With SAM3 and Molmo3, inference runs on your computer. With Nano Banana 3, **each image you run a text prompt or preset on is sent to Google and billed to your key**. Check that you are allowed to share the images first.
+
+Nano Banana 3 needs a Google AI Studio key. You can provide it in either way:
+
+- **Environment variable:** set `GEMINI_API_KEY` before starting the app.
+- **In the app:** enter it under **Gemini API key** on the Input tab. It is saved as **plain text** in `~/.sam3_annotation_tool/gemini_api_key`, outside the repository. **Delete saved key** removes it.
+
+A key saved in the app takes priority over the environment variable. To use another model ID, set `NANOBANANA_MODEL_ID`.
+
+Never put a key in the source code or in a commit.
+
+## Development
+
+```bash
+uv run --extra cuda python -m pytest
+```
+
+| Path | Contents |
+|---|---|
+| `app.py` | Gradio UI and entry point |
+| `src/sam3_annotation_tool/inference.py` | Model loading, SAM3 search and refinement |
+| `src/sam3_annotation_tool/molmo.py` | Molmo3 |
+| `src/sam3_annotation_tool/nanobanana.py` | Nano Banana 3 and its API key |
+| `src/sam3_annotation_tool/controller.py` | Projects, masks and export |
+| `src/sam3_annotation_tool/editor.py`, `labeler.py` | Editor and Labels tabs |
+| `src/sam3_annotation_tool/presets.py` | Prompt presets |
+| `scripts/` | Dataset checks and cleanup, Nano Banana 3 probe (makes paid calls) |
+| `tests/` | Tests |
+
+The Python package keeps its original name, `sam3_annotation_tool`.
+
+## License
+
+The code is licensed under [Apache 2.0](LICENSE). The models have their own terms, and their weights are not included here:
+
+- **SAM3:** Meta's license, on the [model page](https://huggingface.co/facebook/sam3).
+- **Molmo3:** Apache 2.0, see [Molmo3-8B](https://huggingface.co/allenai/Molmo3-8B) and [Molmo3-4B](https://huggingface.co/allenai/Molmo3-4B). Loading it runs code from Ai2's repository, pinned to a fixed revision.
+- **Nano Banana 3:** the [Gemini API terms](https://ai.google.dev/gemini-api/terms).
+
+## Credits
+
+W4ND is a fork of [sam3-annotation-tool](https://github.com/G-Paris/sam3-annotation-tool) by [G-Paris](https://github.com/G-Paris), which provided the original SAM3 annotation app.

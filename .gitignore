@@ -57,13 +57,16 @@ models/
 weights/
 sam3_checkpoint.pt
 
-# Environment files
+# Environment files and API keys
 .env
 .env.*
-
-# Environment files
-.env
-.env.*
+gemini_api_key
 
 # Quantized Molmo3 models saved by the app
 local_models/
+
+# Local datasets, exports and profiler output
+/genba_*/
+/output*/
+/*.zip
+*.out

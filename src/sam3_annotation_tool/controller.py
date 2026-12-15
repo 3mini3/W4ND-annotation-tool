@@ -14,6 +14,28 @@ import cv2
 # What export_data can write: segmentation masks and/or bounding boxes
 EXPORT_FORMATS = ("mask", "bbox")
 
+# Name of the file, next to the project files, that holds the project saved or loaded last
+LAST_PROJECT_FILE = ".last_project"
+
+
+def remember_last_project(project_path: str):
+    """Note `project_path` as the project to resume (the file name only, next to the project)."""
+    try:
+        with open(os.path.join(os.path.dirname(project_path), LAST_PROJECT_FILE), "w", encoding="utf-8") as f:
+            f.write(os.path.basename(project_path))
+    except OSError as e:
+        print(f"Warning: could not remember the last project: {e}")
+
+
+def last_project(folder: str) -> str:
+    """The file name of the project saved or loaded last in `folder`, or "" if it's gone."""
+    try:
+        with open(os.path.join(folder, LAST_PROJECT_FILE), encoding="utf-8") as f:
+            name = f.read().strip()
+    except OSError:
+        return ""
+    return name if name and os.path.exists(os.path.join(folder, name)) else ""
+
 class AppController:
     def __init__(self):
         self.store = GlobalStore()
@@ -809,7 +831,8 @@ class AppController:
             
             # Update active project path
             self.active_project_path = file_path
-            
+            remember_last_project(file_path)
+
             return True, f"Project saved to {file_path} (Images bundled in {assets_dir_name})"
         except Exception as e:
             return False, f"Failed to save project: {e}"
@@ -910,7 +933,8 @@ class AppController:
             
         # Update active project path
         self.active_project_path = file_path
-            
+        remember_last_project(file_path)
+
         return True, msg
 
     def get_all_masks(self):

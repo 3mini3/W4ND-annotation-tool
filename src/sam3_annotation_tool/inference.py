@@ -103,22 +103,29 @@ def load_models(text_model: Optional[str] = None):
     """Load the models once. `text_model`: "sam3" (default) or a Molmo3 choice; with Molmo3,
     SAM3's text model isn't loaded, only its tracker (loaded after Molmo3, so Molmo3 gets the GPU)."""
     global _IMG_MODEL, _IMG_PROCESSOR, _TRK_MODEL, _TRK_PROCESSOR, TEXT_MODEL
-    from . import molmo
+    from . import molmo, nanobanana
+    choices = [*molmo.MODEL_CHOICES, nanobanana.NAME]
     if text_model:
-        if text_model not in molmo.MODEL_CHOICES:
-            raise ValueError(f"Unknown model '{text_model}'. Choose one of: {', '.join(molmo.MODEL_CHOICES)}")
+        if text_model not in choices:
+            raise ValueError(f"Unknown model '{text_model}'. Choose one of: {', '.join(choices)}")
         TEXT_MODEL = text_model
-    if _TRK_MODEL is not None and (_IMG_MODEL is not None or molmo.is_molmo(TEXT_MODEL)): return
+    other_text_model = molmo.is_molmo(TEXT_MODEL) or nanobanana.is_nanobanana(TEXT_MODEL)
+    if _TRK_MODEL is not None and (_IMG_MODEL is not None or other_text_model): return
 
     print(f"🖥️  Using compute device: {device}")
-    if molmo.is_molmo(TEXT_MODEL):
-        molmo.load(TEXT_MODEL)
+    if other_text_model:
+        reserve_gb = 0.0
+        if molmo.is_molmo(TEXT_MODEL):
+            molmo.load(TEXT_MODEL)
+            # Molmo3 needs room for its activations (images are split into up to 8 crops)
+            reserve_gb = MOLMO_RESERVE_GB
+        else:
+            print(f"☁️  {TEXT_MODEL} runs through the Gemini API: images are sent to Google and calls are billed.")
         print("⏳ Loading the SAM3 tracker (refinement)...")
-        # Molmo3 needs room for its activations (images are split into up to 8 crops)
         try:
-            _load_tracker(True, reserve_gb=MOLMO_RESERVE_GB)
+            _load_tracker(True, reserve_gb=reserve_gb)
         except OSError:
-            _load_tracker(False, reserve_gb=MOLMO_RESERVE_GB)
+            _load_tracker(False, reserve_gb=reserve_gb)
         print(f"✅ All models loaded! Text prompts: {TEXT_MODEL}, tracker on {trk_device}")
         return
     print("⏳ Loading SAM3 Models...")
@@ -159,13 +166,15 @@ def search_objects(selector_input: SelectorInput) -> list[ObjectState]:
     """
     Stage A: The Selector
     """
-    from . import molmo
-    if molmo.is_molmo(TEXT_MODEL):
-        # Molmo3 takes text only; boxes are SAM3 examples (the UI warns about them)
+    from . import molmo, nanobanana
+    if molmo.is_molmo(TEXT_MODEL) or nanobanana.is_nanobanana(TEXT_MODEL):
+        # These take text only; boxes are SAM3 examples (the UI warns about them)
         if selector_input.prompts:
             searches = [(item.prompt, item.label) for item in selector_input.prompts]
         else:
             searches = [(selector_input.text, selector_input.class_name_override or selector_input.text or "Object")]
+        if nanobanana.is_nanobanana(TEXT_MODEL):
+            return nanobanana.search(selector_input.image, searches, selector_input.crop_box)
         return molmo.search(TEXT_MODEL, selector_input.image, searches, selector_input.crop_box)
 
     if _IMG_MODEL is None: load_models()
