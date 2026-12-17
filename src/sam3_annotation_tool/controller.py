@@ -1004,7 +1004,7 @@ class AppController:
         import json
         import os
         from .utils import polygons_to_mask
-        from .native_parts import decode_mask
+        from .native_parts import decode_mask, imported_class_name
         
         try:
             with open(file_path, 'r',encoding='utf-8-sig') as f:
@@ -1034,6 +1034,7 @@ class AppController:
         deleted_data = data.get("deleted", {})
         clicks_data = data.get("clicks", {})
         refined_keys = set(data.get("refined", []))
+        migrated_classes = {}
         for rel_path, objects_data in data.get("annotations", {}).items():
             abs_path = os.path.abspath(os.path.join(base_dir, rel_path))
             store = GlobalStore(image_path=abs_path,import_review=data.get("import_review",{}).get(rel_path,{}))
@@ -1055,11 +1056,15 @@ class AppController:
                     mask = decode_mask(obj_data["mask_png"],(w,h)) if "mask_png" in obj_data else polygons_to_mask(polygons,w,h)
                     initial = decode_mask(obj_data["initial_png"],(w,h)) if "initial_png" in obj_data else mask.copy()
 
+                    old_name=obj_data["class_name"]
+                    class_name=imported_class_name(old_name,obj_data.get("parent_id"),obj_data.get("part_index"),
+                                                   store.import_review.get("source"))
+                    if class_name!=old_name: migrated_classes[old_name]=class_name
                     objects[obj_id] = ObjectState(
                         object_id=obj_data["object_id"],
                         number=obj_data.get("number", 0),
                         score=obj_data["score"],
-                        class_name=obj_data["class_name"],
+                        class_name=class_name,
                         anchor_box=obj_data["anchor_box"],
                         binary_mask=mask,
                         initial_mask=initial,
@@ -1094,6 +1099,15 @@ class AppController:
 
             loaded_project.annotations[abs_path] = store
 
+        surviving={o.class_name for store in loaded_project.annotations.values()
+                   for o in (*store.objects.values(),*store.deleted.values())}
+        for old_name,new_name in migrated_classes.items():
+            if old_name in surviving: continue
+            loaded_project.class_name_history=list(dict.fromkeys(
+                new_name if x==old_name else x for x in loaded_project.class_name_history))
+            old_export=loaded_project.label_map.pop(old_name,None)
+            if old_export is not None:
+                loaded_project.label_map.setdefault(new_name,new_name if old_export==old_name else old_export)
         self.project=loaded_project
         self.current_image,self.current_image_path=None,None
         self.store=GlobalStore()

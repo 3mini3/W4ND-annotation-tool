@@ -15,7 +15,19 @@ from .schemas import ObjectState
 MAX_BYTES=12*1024*1024
 MAX_TOTAL=150*1024*1024
 MAX_PIXELS=16_000_000
-CLASS_NAMES={"fruit":"果実","leaf":"萼"}
+CLASS_NAMES={"fruit":"Fruit","leaf":"Calyx"}
+PARENT_CLASS="Strawberry"
+LEGACY_IMPORTED_CLASSES={0:("イチゴ",PARENT_CLASS),
+                         1:("果実",CLASS_NAMES["fruit"]),
+                         2:("萼",CLASS_NAMES["leaf"])}
+
+
+def imported_class_name(class_name, parent_id, part_index, source):
+    """Read earlier built-in labels without relabeling unrelated user classes."""
+    if source!="nano_banana_parts_archive" or type(parent_id) is not int or not 1<=parent_id<=65535 or type(part_index) is not int:
+        return class_name
+    names=LEGACY_IMPORTED_CLASSES.get(part_index)
+    return names[1] if names and class_name==names[0] else class_name
 
 
 def encode_mask(mask):
@@ -86,7 +98,7 @@ def import_project(controller,photo_path,parts_zip_path):
             if not parent.any() or (parent&owners).any():raise ValueError("A parent mask is empty or overlaps another parent.")
             owners|=parent
             flags=[str(x)[:100] for x in row.get("flags",[])][:20]
-            objects.append(_object(n,0,"イチゴ",parent,flags,source_key))
+            objects.append(_object(n,0,PARENT_CLASS,parent,flags,source_key))
             done=set(); used=np.zeros(parent.shape,bool)
             for part in sorted(row.get("parts",[]),key=lambda p:{"fruit":1,"leaf":2}.get(p.get("label"),99)):
                 clazz=part.get("label")

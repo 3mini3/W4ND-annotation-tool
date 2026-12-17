@@ -2,8 +2,8 @@
 
 Use **Import editable parts**, point to the original file and the existing
 parts-level ZIP, confirm the new project, and open **Editor**. No model is
-called. Whole-instance rows (e.g. `1 イチゴ`) and nested rows
-`1-1 果実`, `1-2 萼` are independently selectable and retain the original
+called. Whole-instance rows (e.g. `1 Strawberry`) and nested rows
+`1-1 Fruit`, `1-2 Calyx` are independently selectable and retain the original
 integer parent/part metadata separately from the class and mask UUID.
 Choose exactly one row, then **Brush +**/**Brush −** with a 5-pixel radius.
 The right click applies the opposite. Native Undo restores the previous
