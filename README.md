@@ -205,3 +205,7 @@ The code is licensed under [Apache 2.0](LICENSE). The models have their own term
 ## Credits
 
 W4ND is a fork of [sam3-annotation-tool](https://github.com/G-Paris/sam3-annotation-tool) by [G-Paris](https://github.com/G-Paris), which provided the original SAM3 annotation app.
+
+### [parts-level mode](docs/parts-level.md)
+
+Experimental strawberry instance and flesh/calyx mask drafts. Offline PNG import or explicitly paid two-request Nano Banana generation.

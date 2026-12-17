@@ -1176,6 +1176,10 @@ with gr.Blocks(title=APP_NAME) as demo:
                                                                   elem_classes="undo-click-btn")
                             labels_merge_history = gr.HTML(elem_id="merge-history")
 
+            with gr.TabItem("parts-level mode", id=6):
+                from src.sam3_annotation_tool.parts_level import panel
+                panel(gr)
+
             with gr.TabItem("Export", id=4) as export_screen:              
                 gr.Markdown("### Export data")
                 with gr.Row():
