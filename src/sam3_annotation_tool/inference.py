@@ -1,4 +1,8 @@
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
+from threading import RLock
 from collections import OrderedDict
 
 import torch
@@ -39,6 +43,88 @@ _EMBED_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
 EMBED_CACHE_SIZE = 6
 
 
+
+# Only this process owns these global models. Hold the same lock for both
+# ordinary forwards and the opt-in transaction, including all tiles.
+_MODEL_LOCK = RLock()
+_MODE = ContextVar("sam3_inference_mode", default=(False, False))
+
+
+def _release_selector():
+    global _IMG_MODEL, _IMG_PROCESSOR
+    _IMG_MODEL = _IMG_PROCESSOR = None
+
+
+def _release_tracker():
+    global _TRK_MODEL, _TRK_PROCESSOR
+    _EMBED_CACHE.clear()
+    _TRK_MODEL = _TRK_PROCESSOR = None
+
+
+def _release_unused_cuda():
+    if device == "cuda":
+        torch.cuda.empty_cache()
+
+
+@contextmanager
+def inference_mode(*, low_memory=False, tiled=False):
+    """Opt-in options for one synchronous UI action (not saved in projects)."""
+    with _MODEL_LOCK:
+        if (low_memory or tiled) and TEXT_MODEL != "sam3":
+            raise ValueError("Low memory and tiled inference require the SAM3 text backend.")
+        token = _MODE.set((bool(low_memory), bool(tiled)))
+        try:
+            yield
+        finally:
+            _MODE.reset(token)
+
+
+def _model_stage(stage):
+    def decorate(fn):
+        @wraps(fn)
+        def wrapped(*args, **kwargs):
+            with _MODEL_LOCK:
+                low_memory, tiled = _MODE.get()
+                if stage == "tracker" and tiled:
+                    raise ValueError("Tiled inference only works with SAM3 text prompts or presets.")
+                if not low_memory:
+                    if (TEXT_MODEL == "sam3" and _IMG_MODEL is None) or _TRK_MODEL is None:
+                        load_models()
+                    if stage == "selector" and tiled:
+                        from .tiled_inference import search_tiled
+                        return search_tiled(args[0] if args else kwargs["selector_input"], fn)
+                    return fn(*args, **kwargs)
+                try:
+                    if stage == "selector":
+                        _release_tracker()
+                        _release_unused_cuda()
+                        if _IMG_MODEL is None or _IMG_PROCESSOR is None:
+                            _load_selector(True)
+                        if tiled:
+                            from .tiled_inference import search_tiled
+                            return search_tiled(args[0] if args else kwargs["selector_input"], fn)
+                    else:
+                        _release_selector()
+                        if _TRK_MODEL is None or trk_device != "cpu":
+                            _release_tracker()
+                            _release_unused_cuda()
+                            _load_tracker(True, force_cpu=True)
+                    return fn(*args, **kwargs)
+                finally:
+                    _release_selector()
+                    _release_tracker()
+                    _release_unused_cuda()
+        return wrapped
+    return decorate
+
+
+def _load_selector(local_only):
+    global _IMG_MODEL, _IMG_PROCESSOR
+    processor = Sam3Processor.from_pretrained("facebook/sam3", local_files_only=local_only)
+    model = Sam3Model.from_pretrained("facebook/sam3", local_files_only=local_only).to(device)
+    _IMG_PROCESSOR, _IMG_MODEL = processor, model
+
+
 def _image_key(image: Image.Image) -> str:
     """A key that stays with this image object (ids can be reused after it's freed)."""
     key = getattr(image, "_sam3_key", None)
@@ -70,7 +156,7 @@ TRACKER_KEY_MAPPING = {
     r"^tracker_neck\.": "vision_encoder.neck.",
 }
 
-def _load_tracker(local_only: bool, reserve_gb: float = 0.0):
+def _load_tracker(local_only: bool, reserve_gb: float = 0.0, *, force_cpu=False):
     """The SAM3 tracker on the GPU, or on the CPU when it doesn't fit there
     (with `reserve_gb` left over for another model's activations)."""
     global _TRK_MODEL, _TRK_PROCESSOR, trk_device
@@ -80,8 +166,8 @@ def _load_tracker(local_only: bool, reserve_gb: float = 0.0):
     )
     if info["missing_keys"]:
         raise RuntimeError(f"SAM3 tracker weights missing after load: {sorted(info['missing_keys'])[:5]} ...")
-    trk_device = device
-    if device == "cuda":
+    trk_device = "cpu" if force_cpu else device
+    if trk_device == "cuda":
         # Windows doesn't fail when the GPU is full: it spills into shared memory and everything
         # crawls. So check the room first, keeping some for the other model's activations.
         free, _ = torch.cuda.mem_get_info()
@@ -102,7 +188,12 @@ def _load_tracker(local_only: bool, reserve_gb: float = 0.0):
 def load_models(text_model: Optional[str] = None):
     """Load the models once. `text_model`: "sam3" (default) or a Molmo3 choice; with Molmo3,
     SAM3's text model isn't loaded, only its tracker (loaded after Molmo3, so Molmo3 gets the GPU)."""
-    global _IMG_MODEL, _IMG_PROCESSOR, _TRK_MODEL, _TRK_PROCESSOR, TEXT_MODEL
+    with _MODEL_LOCK:
+        _load_models(text_model)
+
+
+def _load_models(text_model):
+    global TEXT_MODEL
     from . import molmo
     if text_model:
         if text_model not in molmo.MODEL_CHOICES:
@@ -128,18 +219,20 @@ def load_models(text_model: Optional[str] = None):
     
     try:
         # 1. Selector (Sam3Model)
-        _IMG_MODEL = Sam3Model.from_pretrained("facebook/sam3", local_files_only=local_only).to(device)
-        _IMG_PROCESSOR = Sam3Processor.from_pretrained("facebook/sam3", local_files_only=local_only)
+        if _IMG_MODEL is None or _IMG_PROCESSOR is None:
+            _load_selector(local_only)
         
         # 2. Refiner (Sam3TrackerModel)
-        _load_tracker(local_only)
+        if _TRK_MODEL is None:
+            _load_tracker(local_only)
         
     except OSError:
         # Models not cached, need to download first
         print(f"⚠️  Models not in cache, downloading... (this only happens once)")
-        _IMG_MODEL = Sam3Model.from_pretrained("facebook/sam3").to(device)
-        _IMG_PROCESSOR = Sam3Processor.from_pretrained("facebook/sam3")
-        _load_tracker(False)
+        if _IMG_MODEL is None or _IMG_PROCESSOR is None:
+            _load_selector(False)
+        if _TRK_MODEL is None:
+            _load_tracker(False)
     
     print(f"✅ All models loaded!")
 
@@ -155,6 +248,7 @@ def get_bbox_from_mask(mask_arr):
     # Cast to int for schema compatibility
     return [int(x1), int(y1), int(x2), int(y2)]
 
+@_model_stage("selector")
 def search_objects(selector_input: SelectorInput) -> list[ObjectState]:
     """
     Stage A: The Selector
@@ -331,6 +425,7 @@ def group_points(points: list[PointClick]) -> list[list[PointClick]]:
         nearest.append(p)
     return groups
 
+@_model_stage("tracker")
 def segment_points(image: Image.Image, points: list[PointClick], crop_box: Optional[list[int]] = None) -> list[ObjectState]:
     """Segment one object per include point, without text or box prompts."""
     if _TRK_MODEL is None: load_models()
@@ -390,6 +485,7 @@ def segment_points(image: Image.Image, points: list[PointClick], crop_box: Optio
 
     return candidates
 
+@_model_stage("tracker")
 def refine_object(image: Image.Image, obj_state: ObjectState) -> np.ndarray:
     """
     Stage B: The Refiner
