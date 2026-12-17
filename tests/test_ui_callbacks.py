@@ -69,7 +69,7 @@ def test_results_are_numbered_and_all_selected():
     assert masks["value"] == ids(1, 2, 3)
     assert deleted["choices"] == [] and accordion["label"] == "Deleted (0)"
     assert counter == "Image 1/1 · `img.png`"
-    assert image.size == SIZE
+    assert Image.open(image).size == SIZE
 
 
 def test_click_goes_to_the_nearest_selected_mask():
@@ -159,6 +159,23 @@ def test_hover_map_matches_the_drawing():
     url = re.search(r'data-map="data:image/png;base64,([^"]+)"', hover).group(1)
     owner = np.array(Image.open(io.BytesIO(base64.b64decode(url))).convert("RGB"))[..., 0]
     assert owner[120, 120] == 3
+
+
+def test_selecting_sends_colors_instead_of_a_new_image():
+    import html, json, re
+    def drawing(hover):
+        return json.loads(html.unescape(re.search(r'data-masks="([^"]+)"', hover).group(1)))
+    photo, hover = editor.render(ids(1, 2, 3))[:2]
+    assert not np.array(Image.open(photo)).any()  # the plain (black) photo, without masks
+    everything = drawing(hover)
+    assert [m[3] for m in everything] == [1, 1, 1]
+    # Another selection: same file and mask colors, only the selection differs
+    photo2, hover = editor.render(ids(2))[:2]
+    assert photo2 == photo
+    assert [m[:3] for m in drawing(hover)] == [m[:3] for m in everything]
+    assert [m[3] for m in drawing(hover)] == [0, 1, 0]
+    # The "small bits" preview has the masks in the image, so the page must not draw them again
+    assert "data-masks" not in editor.render(ids(2), small_area=10)[1]
 
 
 def test_opening_after_inference_selects_everything():
@@ -394,7 +411,7 @@ def add_specks():
 
 def test_small_bits_preview_shows_a_sample_and_the_bits():
     add_specks()
-    plain = np.array(editor.render(ids(1, 2, 3, 4))[0])
+    plain = np.array(Image.open(editor.render(ids(1, 2, 3, 4))[0]))
     preview, count = editor.draw_small_preview(controller.current_image, controller.sorted_objects(),
                                                set(ids(1, 2, 3, 4)), 10)
     assert count == 3  # the 2x2 and 3x3 specks of #1 and the speck that is all of #4

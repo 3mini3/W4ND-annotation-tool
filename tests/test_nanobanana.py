@@ -1,4 +1,5 @@
-"""Nano Banana 3 as the text-prompt model. The API is faked: no network, no key, no cost."""
+"""Nano Banana 3 for re-cutting masks. The API is faked: no network, no key, no cost."""
+import json
 import os
 import sys
 
@@ -9,75 +10,104 @@ from PIL import Image
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from src.sam3_annotation_tool import inference, nanobanana
-from src.sam3_annotation_tool.inference import search_objects
-from src.sam3_annotation_tool.schemas import PromptItem, SelectorInput
 
 
-def rgba_layer(size, boxes):
-    """A transparent layer with opaque squares at `boxes` (x1, y1, x2, y2)."""
-    w, h = size
-    alpha = np.zeros((h, w), dtype=np.uint8)
-    for x1, y1, x2, y2 in boxes:
-        alpha[y1:y2, x1:x2] = 255
-    rgba = np.zeros((h, w, 4), dtype=np.uint8)
-    rgba[..., 3] = alpha
-    return Image.fromarray(rgba, "RGBA")
+SIZE = (1000, 800)
+
+
+def square(x1, y1, x2, y2, size=SIZE):
+    mask = np.zeros(size[::-1], dtype=bool)
+    mask[y1:y2, x1:x2] = True
+    return mask
 
 
 @pytest.fixture
-def asked(monkeypatch):
-    """Fake API: a background, one layer holding two separate squares, one layer with one square."""
-    calls = []
+def api(monkeypatch):
+    """Fake API: paints `api.boxes` ((x1, y1, x2, y2), color), given in pixels of the square that
+    was sent, at twice its size. `api.calls` keeps the requests."""
+    class Api:
+        pass
+    api = Api()
+    api.boxes, api.calls = [], []
 
-    def fake_generate(image, prompt):
-        calls.append((prompt, image.size))
-        w, h = image.size
-        return [Image.new("RGB", image.size),
-                rgba_layer(image.size, [(0, 0, 10, 10), (20, 20, 30, 40)]),
-                rgba_layer(image.size, [(w - 10, h - 10, w, h)])]
+    def fake_paint(image, prompt):
+        api.calls.append((prompt, image.size))
+        out = Image.new("RGB", (image.width * 2, image.height * 2), (6, 3, 9))  # not quite black
+        for (x1, y1, x2, y2), color in api.boxes:
+            out.paste(color, (2 * x1, 2 * y1, 2 * x2, 2 * y2))
+        return out
 
-    monkeypatch.setattr(nanobanana, "_generate_layers", fake_generate)
-    monkeypatch.setattr(inference, "TEXT_MODEL", nanobanana.NAME)
-    return calls
-
-
-def test_layers_become_objects_split_by_region(asked):
-    found = search_objects(SelectorInput(image=Image.new("RGB", (100, 80)), text="sheep"))
-    assert asked == [(nanobanana.PROMPT.format("sheep"), (100, 80))]
-    assert [o.anchor_box for o in found] == [[0, 0, 9, 9], [20, 20, 29, 39], [90, 70, 99, 79]]
-    assert all(o.class_name == "sheep" and o.binary_mask.shape == (80, 100) for o in found)
+    monkeypatch.setattr(nanobanana, "_paint", fake_paint)
+    return api
 
 
-def test_descriptive_prompt_goes_into_the_instruction(asked):
-    search_objects(SelectorInput(image=Image.new("RGB", (100, 80)), text=" the sheep facing left ",
-                                 class_name_override="sheep"))
-    assert "extract: the sheep facing left." in asked[0][0]
+def annotations(prompt):
+    return json.loads(next(line for line in prompt.splitlines() if line.startswith("[{")))
 
 
-def test_crop_is_pasted_back_and_presets_run_each_prompt(asked):
-    found = search_objects(SelectorInput(
-        image=Image.new("RGB", (100, 80)), crop_box=[50, 40, 100, 80],
-        prompts=[PromptItem(prompt="ripe strawberry", class_name="ripe"), PromptItem(prompt="leaf")]))
-    assert [size for _, size in asked] == [(50, 40), (50, 40)]
-    assert [o.class_name for o in found] == ["ripe"] * 3 + ["leaf"] * 3
-    assert found[0].anchor_box == [50, 40, 59, 49]  # the crop starts at (50, 40)
+def test_recut_sends_a_square_and_decodes_its_color(api):
+    # 100x100 mask: 40% on each side + 16 px = 196x196, from (452, 352). Colors a bit off
+    api.boxes = [((40, 40, 150, 150), (240, 20, 12)), ((0, 0, 4, 4), (255, 0, 0))]  # the object and a speck
+    new = nanobanana.recut(Image.new("RGB", SIZE), square(500, 400, 600, 500), "berry")
+    (prompt, sent), = api.calls
+    assert sent == (196, 196) and "the first one is: berry" in prompt
+    assert annotations(prompt) == [
+        {"box_2d": [245, 245, 755, 755], "mask_hex_color": "#FF0000"},
+        {"label": "segmentation background", "mask_hex_color": "#000000"}]
+    assert np.array_equal(new, square(492, 392, 602, 502))
 
 
-def test_background_and_specks_are_skipped():
-    size = (200, 200)
-    layers = [rgba_layer(size, [(0, 0, 200, 190)]),          # covers >90%: background
-              Image.new("RGB", size),                          # no alpha: background
-              rgba_layer(size, [(50, 50, 52, 52), (100, 100, 140, 140)])]  # a speck and an object
-    found = nanobanana.layers_to_objects(layers, "x", size)
-    assert [o.anchor_box for o in found] == [[100, 100, 139, 139]]
+def test_touching_neighbors_get_their_own_color(api):
+    # The neighbor touches the object on the right; a duplicate and an all-covering mask are not neighbors
+    others = [square(600, 400, 700, 500), square(502, 400, 600, 500), square(0, 0, 1000, 800), square(0, 0, 50, 50)]
+    api.boxes = [((48, 48, 148, 148), (255, 0, 0)), ((148, 48, 196, 148), (0, 255, 0))]
+    new = nanobanana.recut(Image.new("RGB", SIZE), square(500, 400, 600, 500), "berry", others)
+    boxes = annotations(api.calls[0][0])
+    assert [b["mask_hex_color"] for b in boxes] == ["#FF0000", "#00FF00", "#000000"]
+    assert boxes[1]["box_2d"] == [245, 755, 755, 1000]
+    assert np.array_equal(new, square(500, 400, 600, 500))
 
 
-def test_layers_of_another_size_are_resized():
-    layer = rgba_layer((50, 40), [(0, 0, 25, 20)])
-    (resized,) = nanobanana._match_size([layer], (100, 80))
-    assert resized.size == (100, 80)
-    found = nanobanana.layers_to_objects([resized], "x", (100, 80))
-    assert found[0].anchor_box == [0, 0, 49, 39]
+def test_recut_at_the_border_of_the_photo(api):
+    api.boxes = [((48, 48, 148, 148), (255, 0, 0))]
+    new = nanobanana.recut(Image.new("RGB", SIZE), square(0, 0, 100, 100), "berry")
+    assert api.calls[0][1] == (196, 196)  # still a square
+    assert np.array_equal(new, square(0, 0, 100, 100))
+
+
+def test_recut_returns_nothing_when_the_result_does_not_match(api):
+    for boxes in ([], [((0, 0, 40, 40), (255, 0, 0))]):
+        api.boxes = boxes
+        assert nanobanana.recut(Image.new("RGB", SIZE), square(500, 400, 600, 500), "berry") is None
+
+
+def test_a_stretched_result_is_an_error():
+    with pytest.raises(RuntimeError, match="square"):
+        nanobanana._decode(Image.new("RGB", (200, 100)), nanobanana.COLORS[:1], 100)
+
+
+def test_split_gives_one_mask_per_color(api, monkeypatch):
+    # The selection: 200x100 at (400, 300). 10% + 16 px around it: 256x256 from (372, 222)
+    api.boxes = [((28, 78, 128, 178), (250, 40, 30)), ((128, 78, 228, 178), (30, 60, 250)),  # touching
+                 ((10, 10, 40, 40), (250, 40, 30)),                                          # same color, apart
+                 ((200, 10, 201, 11), (255, 255, 255))]                                      # a speck
+    found = nanobanana.split(Image.new("RGB", SIZE), square(400, 300, 600, 400), "berry")
+    (prompt, sent), = api.calls
+    assert sent == (256, 256) and "each individual berry" in prompt
+    expected = [square(400, 300, 500, 400), square(500, 300, 600, 400), square(382, 232, 412, 262)]
+    assert len(found) == 3
+    assert all(max(nanobanana.mask_iou(f, e) for f in found) > 0.97 for e in expected)
+    assert not (found[0] & found[1]).any()
+
+
+def test_split_survives_blurred_edges_and_texture():
+    rng = np.random.default_rng(0)
+    pixels = np.zeros((400, 400, 3), dtype=np.float32)
+    pixels[100:300, 50:200], pixels[100:300, 200:350] = (230, 60, 40), (60, 200, 90)
+    pixels = nanobanana.cv2.GaussianBlur(pixels, (5, 5), 0) + rng.integers(0, 8, pixels.shape)
+    found = nanobanana._decode_instances(Image.fromarray(pixels.clip(0, 255).astype(np.uint8)), 400)
+    assert len(found) == 2 and all(abs(m.sum() - 200 * 150) < 1500 for m in found)
+    assert nanobanana._decode_instances(Image.new("RGB", (100, 100)), 100) == []
 
 
 @pytest.fixture
@@ -118,7 +148,6 @@ def test_bad_keys_are_rejected_and_the_cached_client_is_dropped(key_file, monkey
     assert nanobanana._CLIENT is None
 
 
-def test_model_is_a_valid_startup_choice():
-    assert nanobanana.is_nanobanana("nanobanana3") and not nanobanana.is_nanobanana("sam3")
+def test_it_is_not_a_startup_model():
     with pytest.raises(ValueError, match="nanobanana3"):
-        inference.load_models("nanobanana9")
+        inference.load_models("nanobanana3")

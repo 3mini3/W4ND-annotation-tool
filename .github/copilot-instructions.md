@@ -1,7 +1,7 @@
 # W4ND Annotation Tool - Copilot Instructions
 
 ## Project Overview
-W4ND is a Python-based image annotation tool with a **Gradio** web interface. The model for text prompts is chosen at startup (`--model`): **SAM3** (default), **Molmo3** (local) or **Nano Banana 3** (paid Gemini API). The SAM3 tracker is always loaded, for click refinement and point prompts.
+W4ND is a Python-based image annotation tool with a **Gradio** web interface. The model for text prompts is chosen at startup (`--model`): **SAM3** (default) or **Molmo3**, both local. **Nano Banana 3** (paid Gemini API) is not a startup model: the editor uses it to correct selected masks (Re-cut each, Split into objects). The SAM3 tracker is always loaded, for click refinement and point prompts.
 
 The product name is W4ND; the Python package is still `sam3_annotation_tool`.
 
@@ -10,7 +10,8 @@ The project follows a loose MVC (Model-View-Controller) pattern:
 - **View (`app.py`)**: Defines the Gradio UI layout, event listeners, and state variables (`gr.State`). It delegates logic to the Controller.
 - **Controller (`src/sam3_annotation_tool/controller.py`)**: Manages application state (`AppController`), including the current image, playlist, and annotations (`GlobalStore`). It coordinates between the UI and the Inference engine.
 - **Model/Logic (`src/sam3_annotation_tool/inference.py`)**: Loads the models (`Sam3Model`, `Sam3TrackerModel`), runs SAM3 and passes text prompts to the chosen model.
-- **Other text models**: `molmo.py` (Molmo3) and `nanobanana.py` (Nano Banana 3, including its API key).
+- **Other models**: `molmo.py` (Molmo3, text prompts) and `nanobanana.py` (Nano Banana 3, re-cutting masks, and its API key).
+- **Undo (`history.py`)**: Wrap every handler that changes masks in `with controller.step("Name", selected_ids, save=True):`. Replace mask arrays, never edit them in place.
 - **Screens**: `editor.py` (Editor tab) and `labeler.py` (Labels tab); `presets.py` stores prompt presets.
 - **Data Models (`src/sam3_annotation_tool/schemas.py`)**: Defines core data structures like `ObjectState`, `ProjectState`, and `SelectorInput`.
 - **Helpers (`src/sam3_annotation_tool/view_helpers.py`)**: UI-specific utilities (drawing boxes on images, formatting dataframes).

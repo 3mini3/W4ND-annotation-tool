@@ -155,7 +155,7 @@ def export(photo, instances, semantic, allow_resize=False):
     return preview, data, str(out)
 
 
-def panel(gr):
+def panel(gr, allow_paid=True):
     gr.Markdown("### parts-level mode · Strawberry\n1 = fruit · 2 = leaf / calyx. Amber = inspect. "
                 "All outputs are drafts. Review against the photo, correct either PNG and rerun. "
                 "Import is offline; online generation is opt-in. Use the same oriented original for both prompts.")
@@ -166,16 +166,18 @@ def panel(gr):
         for name, prompt in [('1. Instances', INSTANCE), ('2. Semantic', SEMANTIC)]:
             gr.Textbox(value=prompt,label=name,interactive=False,buttons=["copy"])
     inputs.append(gr.Checkbox(label="Allow nearest-neighbor scaling of equal-aspect maps (inspect alignment)"))
-    agree = gr.Checkbox(label="Send this original to Google twice (paid; no retry).")
-    generate = gr.Button("Generate both maps + build draft · 2 paid requests")
+    if allow_paid:
+        agree = gr.Checkbox(label="Send this original to Google twice (paid; no retry).")
+        generate = gr.Button("Generate both maps + build draft · 2 paid requests")
     run = gr.Button("Build nested masks", variant="primary")
     preview = gr.Image(label="Draft · amber regions need review", format="png")
     download = gr.File(label="Full-size lossless masks + parts.json")
     table = gr.JSON(label="Parent IDs and review flags")
     run.click(export, inputs, [preview, table, download], api_name=False)
-    generate.click(generate_draft, [inputs[0], agree],
-                   [inputs[1], inputs[2], preview, table, download, agree],
-                   api_name=False, concurrency_limit=1, trigger_mode="once")
+    if allow_paid:
+        generate.click(generate_draft, [inputs[0], agree],
+                       [inputs[1], inputs[2], preview, table, download, agree],
+                       api_name=False, concurrency_limit=1, trigger_mode="once")
 
 
 def _request(original, prompt, key, model):

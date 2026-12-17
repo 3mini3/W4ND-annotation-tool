@@ -1,17 +1,21 @@
-"""Nano Banana 3 (Google, Gemini API) as the text-prompt segmentation model, instead of SAM3's selector.
+"""Nano Banana 3 (Google, Gemini API): a second opinion for masks that SAM3 or Molmo3 cut out badly.
 
-Chosen at startup (`python app.py --model nanobanana3`). The model is called through the API, so
-the image leaves this computer and every call is billed: needs GEMINI_API_KEY (an AI Studio key).
+Two buttons in the editor, for the selected masks only (it sends their surroundings, not the whole
+photo). Every call is billed: needs an API key (Google AI Studio).
 
-It isn't a segmentation model: asked to "decompose the layers", it returns a background layer and
-RGBA layers of the objects. Their alpha channel is the mask (the layers keep the image's size and
-positions). A layer can hold several objects, so each connected region of it becomes one object.
-Touching objects stay in one region: split them in the editor or refine them with SAM3 clicks.
+- Re-cut each (`recut`): a better outline for one mask at a time, one call per mask.
+- Split into objects (`split`): one call for the whole selection, which is replaced by the single
+  objects found there: for masks that hold several objects, or that miss some.
 
-As with Molmo3, SAM3's text model isn't loaded; only its tracker stays (refinement, points).
+It is an image model, used as Google's guide describes
+(https://aistudio.google.com/learn/visual-perception-with-nano-banana-3): the prompt gives boxes,
+each with a color, or asks for one color per object, and the model paints a flat map on black
+that is decoded by color. For `recut` the existing masks provide the boxes: one for the mask to
+re-cut, and one in another color for each neighbor, so that touching objects are told apart.
 """
 import base64
 import io
+import json
 import os
 import time
 from typing import Optional
@@ -20,34 +24,48 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from .schemas import ObjectState
+from .utils import mask_bbox, mask_iou
 
 NAME = "nanobanana3"
 MODEL_ID = os.environ.get("NANOBANANA_MODEL_ID", "gemini-nano-banana-3")
-# PNG (transparency) output is only available in v1beta; v1 serves image/jpeg only
+# PNG output is only available in v1beta; v1 serves image/jpeg only, which blurs the colors
 API_VERSION = "v1beta"
 API_KEY_ENV = "GEMINI_API_KEY"
-TIMEOUT_MS = 120_000
+TIMEOUT_MS = 300_000 # 2K with high thinking is slow
 RETRIES = 3
 
-# What the model is asked for each text prompt. The text can be a word or a description
-# ("the sheep facing left"): the model reads it as an instruction, not as a class label.
-PROMPT = ("Decompose the layers in this image, but only extract: {}. "
-          "Return every matching object as its own transparent layer, keeping its original "
-          "position and size, plus one background layer.")
+# As in the guide's benchmarks. Lower values are cheaper and faster, but less exact
+IMAGE_SIZE = "2K"
+THINKING_LEVEL = "high"
 
-ALPHA_THRESHOLD = 128
-# A layer covering more of the image than this is the background, not an object
-BACKGROUND_COVERAGE = 0.9
-# Regions smaller than this share of the image are specks (matting fringes), not objects
-MIN_AREA_FRACTION = 0.0003
-MIN_AREA_PIXELS = 20
+# One color per box, far apart so that slightly wrong colors still decode. The first is the mask to re-cut.
+COLORS = ["#FF0000", "#00FF00", "#0000FF", "#FFFF00", "#FF00FF", "#00FFFF"]
+RECUT_PROMPT = """Generate a flat-color segmentation map aligned 1:1 with this image corresponding to the \
+following geometric prompt annotations (normalized [0, 1000] coordinates where box_2d is [ymin, xmin, ymax, xmax]):
+{annotations}
+Each box_2d marks exactly one individual object; the first one is: {name}. The boxes come from rough masks, so follow \
+the true outline of each object, even where it leaves its box. Objects of the same kind that touch or overlap are \
+separate: each pixel gets the color of the object that is visible there. Render everything else in pure black \
+(#000000). No outlines, no shading, no gradients, no text, just solid colors."""
+SPLIT_PROMPT = """Generate an instance segmentation map aligned 1:1 with this image. Paint each individual {name} in \
+its own distinct solid color. Find every one of them, also small, partly hidden or differently colored ones. \
+Objects that touch or overlap are separate and must get clearly different, bright colors. All other pixels are \
+pure black (#000000). No outlines, no borders, no shading, no gradients, no text, just solid colors."""
+# Surroundings sent along on each side, as a share of the mask's longer side
+RECUT_MARGIN = 0.4
+SPLIT_MARGIN = 0.1
+# A result that overlaps the old mask less than this (IoU) is another object
+RECUT_MIN_IOU = 0.1
+# Separate bits smaller than this share of the biggest one are painting errors
+MIN_BIT_SHARE = 0.05
+# split: a pixel belongs to an object if its brightest channel is above this
+BLACK_LEVEL = 64
+# split: inside an object, neighboring pixels differ by less than this per channel
+FLAT_TOLERANCE = 24
+# split: objects smaller than this share of the painted picture are specks
+MIN_OBJECT_SHARE = 0.0001
 
 _CLIENT = None
-
-
-def is_nanobanana(model_name: Optional[str]) -> bool:
-    return model_name == NAME
 
 
 # The key entered in the UI is saved here, in the user's home folder (not in the project, so it
@@ -109,22 +127,20 @@ def _client():
     if _CLIENT is not None: return _CLIENT
     key = api_key()
     if not key:
-        raise RuntimeError(f"{NAME} needs an API key: enter it in the API key field of the Input tab, or set "
+        raise RuntimeError(f"{NAME} needs an API key: enter it in the editor under \"Nano Banana 3 key\", or set "
                            f"the {API_KEY_ENV} environment variable (a Google AI Studio key).")
     try:
         from google import genai
     except ImportError as e:
-        raise RuntimeError(f"{NAME} needs the google-genai package: run `uv pip install google-genai` "
-                           "(or start the app with `uv run --with google-genai app.py ...`).") from e
+        raise RuntimeError(f"{NAME} needs the google-genai package: run `uv sync`.") from e
     _CLIENT = genai.Client(api_key=key, http_options={"api_version": API_VERSION, "timeout": TIMEOUT_MS})
     return _CLIENT
 
 
-def _generate_layers(image: Image.Image, prompt: str) -> list[Image.Image]:
-    """One API call: the layers the model returns (background first). Retries on rate limits
-    and temporary server errors."""
+def _paint(image: Image.Image, prompt: str) -> Image.Image:
+    """One API call: the picture the model paints for a square image. Retries on rate limits and
+    temporary server errors."""
     client = _client()  # First: a missing key or package is reported before anything else
-    from google.genai import interactions
     buf = io.BytesIO()
     image.save(buf, "PNG")
     data = base64.b64encode(buf.getvalue()).decode()
@@ -132,9 +148,11 @@ def _generate_layers(image: Image.Image, prompt: str) -> list[Image.Image]:
         try:
             interaction = client.interactions.create(
                 model=MODEL_ID,
-                input=[interactions.ImageContent(data=data, mime_type="image/png"),
-                       interactions.TextContent(text=prompt)],
-                response_format=[interactions.ImageResponseFormat(mime_type="image/png")],
+                input=[{"type": "text", "text": prompt},
+                       {"type": "image", "data": data, "mime_type": "image/png"}],
+                response_format={"type": "image", "image_size": IMAGE_SIZE, "aspect_ratio": "1:1",
+                                 "mime_type": "image/png"},
+                generation_config={"thinking_level": THINKING_LEVEL},
             )
             break
         except Exception as e:
@@ -146,67 +164,130 @@ def _generate_layers(image: Image.Image, prompt: str) -> list[Image.Image]:
     if interaction.status != "completed":
         raise RuntimeError(f"{NAME} did not complete the request (status: {interaction.status}); "
                            "the image or prompt may have been blocked.")
-    layers = []
     for step in getattr(interaction, "steps", None) or []:
         if getattr(step, "type", None) != "model_output": continue
         for block in step.content or []:
             if getattr(block, "type", None) == "image" and getattr(block, "data", None):
-                layers.append(Image.open(io.BytesIO(base64.b64decode(block.data))))
-    return layers
+                return Image.open(io.BytesIO(base64.b64decode(block.data))).convert("RGB")
+    raise RuntimeError(f"{NAME} returned no image.")
 
 
-def layers_to_objects(layers: list[Image.Image], class_name: str, image_size, offset=(0, 0)) -> list[ObjectState]:
-    """Every object in the foreground layers as an object of `class_name`, in full-image pixels.
-
-    `layers` have the size of the (cropped) image the model saw, which starts at `offset` in the
-    full image of `image_size` (w, h). The alpha channel is the mask; a layer with no alpha
-    channel, or one that covers almost everything, is the background and is skipped."""
-    from .inference import get_bbox_from_mask
-    w, h = image_size
-    ox, oy = offset
-    objects = []
-    for layer in layers:
-        if layer.mode != "RGBA": continue
-        alpha = np.asarray(layer.getchannel("A")) > ALPHA_THRESHOLD
-        if alpha.mean() > BACKGROUND_COVERAGE: continue
-        n, labels = cv2.connectedComponents(alpha.astype(np.uint8), connectivity=8)
-        min_area = max(MIN_AREA_PIXELS, MIN_AREA_FRACTION * alpha.size)
-        for i in range(1, n):
-            region = labels == i
-            if region.sum() < min_area: continue
-            mask = np.zeros((h, w), dtype=bool)
-            mh, mw = min(region.shape[0], h - oy), min(region.shape[1], w - ox)
-            mask[oy:oy + mh, ox:ox + mw] = region[:mh, :mw]
-            box = get_bbox_from_mask(mask)
-            if box is None: continue
-            objects.append(ObjectState(score=1.0, anchor_box=box, binary_mask=mask,
-                                       initial_mask=mask, class_name=class_name))
-    return objects
+def _check_square(painted: Image.Image):
+    if abs(painted.width / painted.height - 1) > 0.02:
+        raise RuntimeError(f"{NAME} returned a {painted.width}x{painted.height} image instead of a square one.")
 
 
-def _match_size(layers: list[Image.Image], size) -> list[Image.Image]:
-    """Layers at the size of the image that was sent (the model keeps it; resize if it ever doesn't)."""
-    return [layer if layer.size == tuple(size) else layer.resize(size, Image.NEAREST) for layer in layers]
+class _Square:
+    """A square around a mask, so the result can't be stretched. Outside the photo it is black."""
+    def __init__(self, mask: np.ndarray, margin: float):
+        y0, y1, x0, x1 = mask_bbox(mask)
+        self.shape = h, w = mask.shape
+        self.side = side = int(max(x1 - x0, y1 - y0) * (1 + 2 * margin)) + 16
+        self.left, self.top = left, top = (x0 + x1 - side) // 2, (y0 + y1 - side) // 2
+        cx0, cy0, cx1, cy1 = max(0, left), max(0, top), min(w, left + side), min(h, top + side)
+        self.photo = np.s_[cy0:cy1, cx0:cx1]                              # the covered part of the photo
+        self.inside = np.s_[cy0 - top:cy1 - top, cx0 - left:cx1 - left]   # the same part in the square
+
+    def image(self, image: Image.Image) -> Image.Image:
+        return image.convert("RGB").crop((self.left, self.top, self.left + self.side, self.top + self.side))
+
+    def cut(self, mask: np.ndarray) -> np.ndarray:
+        out = np.zeros((self.side, self.side), dtype=bool)
+        out[self.inside] = mask[self.photo]
+        return out
+
+    def paste(self, mask: np.ndarray) -> np.ndarray:
+        out = np.zeros(self.shape, dtype=bool)
+        out[self.photo] = mask[self.inside]
+        return out
 
 
-def search(image: Image.Image, searches, crop_box=None) -> list[ObjectState]:
-    """Text-prompt segmentation with Nano Banana 3. `searches`: [(prompt text, class name), ...]."""
-    image = image.convert("RGB")
-    full_size = image.size
-    offset = (0, 0)
-    if crop_box:
-        x1, y1 = max(0, crop_box[0]), max(0, crop_box[1])
-        x2, y2 = min(full_size[0], crop_box[2]), min(full_size[1], crop_box[3])
-        if x2 > x1 and y2 > y1:
-            image = image.crop((x1, y1, x2, y2))
-            offset = (x1, y1)
+def _neighbors(mask: np.ndarray, others, limit: int) -> list[np.ndarray]:
+    """The masks (cut to the same square) that need their own color, biggest first. Duplicates of
+    `mask`, and masks inside or around it, are left out: they would claim its pixels."""
+    found = []
+    for other in others:
+        area = int(np.count_nonzero(other))
+        if not area: continue
+        shared = int(np.count_nonzero(mask & other))
+        if shared > 0.5 * min(area, int(np.count_nonzero(mask))): continue
+        found.append((area, other))
+    return [m for _, m in sorted(found, key=lambda f: -f[0])[:limit]]
 
-    candidates = []
-    for text, class_name in searches:
-        if not text: continue
-        prompt = PROMPT.format(text.strip())
-        layers = _match_size(_generate_layers(image, prompt), image.size)
-        found = layers_to_objects(layers, class_name, full_size, offset)
-        print(f"   - {NAME} '{text.strip()}' -> {len(layers)} layers, {len(found)} x '{class_name}'")
-        candidates.extend(found)
-    return candidates
+
+def _decode(painted: Image.Image, colors, side: int) -> np.ndarray:
+    """recut: the pixels painted in the first color, at `side` x `side`. Every pixel counts as the closest
+    color, black included: the model's colors can be slightly off."""
+    _check_square(painted)
+    palette = np.array([[0, 0, 0], *[[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in colors]], dtype=np.int32)
+    pixels = np.asarray(painted.convert("RGB"), dtype=np.int32)
+    distances = np.stack([((pixels - color) ** 2).sum(axis=-1) for color in palette])
+    target = (distances.argmin(axis=0) == 1).astype(np.float32)
+    method = cv2.INTER_AREA if painted.width > side else cv2.INTER_LINEAR
+    target = (cv2.resize(target, (side, side), interpolation=method) > 0.5).astype(np.uint8)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(target, connectivity=8)
+    if n < 2: return target.astype(bool)
+    # An object can be in several parts (something in front of it): only drop the small bits
+    areas = stats[:, cv2.CC_STAT_AREA].copy()
+    areas[0] = 0
+    return np.isin(labels, np.flatnonzero(areas >= MIN_BIT_SHARE * areas.max()))
+
+
+def recut(image: Image.Image, mask: np.ndarray, class_name: str, others=()) -> Optional[np.ndarray]:
+    """A new outline for the object under `mask` (full-image size), with one paid call.
+    `others`: the other masks of the image. None if the result doesn't match the old mask."""
+    if not np.any(mask): return None
+    square = _Square(mask, RECUT_MARGIN)
+    side = square.side
+    old = square.cut(mask)
+    targets = [old, *_neighbors(old, (square.cut(m) for m in others), len(COLORS) - 1)]
+    annotations = []
+    for m, color in zip(targets, COLORS):
+        b = mask_bbox(m)
+        annotations.append({"box_2d": [round(1000 * b[k] / side) for k in (0, 2, 1, 3)], "mask_hex_color": color})
+    annotations.append({"label": "segmentation background", "mask_hex_color": "#000000"})
+    prompt = RECUT_PROMPT.format(annotations=json.dumps(annotations), name=class_name)
+
+    painted = _paint(square.image(image), prompt)
+    new = square.paste(_decode(painted, COLORS[:len(targets)], side))
+    iou = mask_iou(new, mask)
+    print(f"   - {NAME} '{class_name}' {side}x{side}, {len(targets) - 1} neighbor(s) -> {painted.size}, IoU with the old mask {iou:.2f}")
+    return new if iou >= RECUT_MIN_IOU else None
+
+
+def _decode_instances(painted: Image.Image, side: int) -> list[np.ndarray]:
+    """split: one mask per painted object, at `side` x `side`.
+
+    The colors aren't known, so objects are told apart by where the color changes: connected flat
+    areas are the cores, and the blurred pixels between them go to the closest core. Two objects
+    painted alike are one if they touch; one object in two separate parts becomes two."""
+    _check_square(painted)
+    pixels = np.asarray(painted.convert("RGB"))
+    foreground = pixels.max(axis=-1) > BLACK_LEVEL
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    flat = (cv2.dilate(pixels, kernel).astype(int) - cv2.erode(pixels, kernel)).max(axis=-1) < FLAT_TOLERANCE
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((flat & foreground).astype(np.uint8), connectivity=4)
+    big = stats[:, cv2.CC_STAT_AREA] >= MIN_OBJECT_SHARE * foreground.size
+    big[0] = False
+    cores = np.where(big[labels], labels, 0)
+    if not cores.any(): return []
+    # For each pixel, the number of the closest core pixel -> the label of that core
+    distance, nearest = cv2.distanceTransformWithLabels((cores == 0).astype(np.uint8), cv2.DIST_L2, 5,
+                                                        labelType=cv2.DIST_LABEL_PIXEL)
+    label_of = np.zeros(nearest.max() + 1, dtype=np.int32)
+    label_of[nearest[cores > 0]] = cores[cores > 0]
+    # Only the soft edge of an object: specks further away belong to none
+    grown = np.where(foreground & (distance <= 4), label_of[nearest], 0)
+    grown = cv2.resize(grown.astype(np.int32), (side, side), interpolation=cv2.INTER_NEAREST)
+    return [grown == i for i in np.unique(grown) if i]
+
+
+def split(image: Image.Image, mask: np.ndarray, class_name: str) -> list[np.ndarray]:
+    """The single objects of this kind in the area of `mask`, the union of the selected masks
+    (full-image size), with one paid call."""
+    if not np.any(mask): return []
+    square = _Square(mask, SPLIT_MARGIN)
+    painted = _paint(square.image(image), SPLIT_PROMPT.format(name=class_name))
+    found = [m for m in map(square.paste, _decode_instances(painted, square.side)) if m.any()]
+    print(f"   - {NAME} split '{class_name}' {square.side}x{square.side} -> {painted.size}, {len(found)} object(s)")
+    return found

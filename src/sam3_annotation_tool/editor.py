@@ -2,6 +2,10 @@
 
 Clicks refine the nearest *selected* mask; select one mask to target it explicitly.
 Every full refresh returns the updates listed in `view`, partial ones those in `render`.
+
+The image component holds the plain photo. The masks, numbers and click points are drawn over it
+by the page script (setupHover in app.py), from the data in `hover_data`: selecting masks
+recolors them in the browser, without drawing and sending the whole image again.
 """
 import base64
 import html
@@ -12,16 +16,20 @@ import time
 
 import gradio as gr
 import numpy as np
+from gradio.processing_utils import save_pil_to_cache
+from gradio.utils import get_upload_folder
 from PIL import Image
 
+from . import nanobanana
 from .controller import controller
 from PIL import ImageDraw
 
 from .utils import small_regions
-from .view_helpers import draw_all_objects, load_font, stack_masks
+from .view_helpers import (draw_all_objects, label_font_size, load_font, object_palette, place_labels,
+                           stack_masks)
 
-# Longest side of the mask map sent to the browser for hover highlighting
-HOVER_MAP_SIZE = 1024
+# Longest side of the mask map sent to the browser, for drawing the masks and hover highlighting
+HOVER_MAP_SIZE = 2048
 
 # Number of updates returned by `render` and `view` (keep in sync with them and app.py)
 RENDER_LEN = 4
@@ -29,7 +37,11 @@ VIEW_LEN = RENDER_LEN + 5
 
 
 def mask_label(obj) -> str:
-    return f"#{obj.number} {obj.class_name} ({obj.score:.2f})"
+    if obj.parent_id is not None:
+        prefix = "　" if obj.part_index else ""
+        warning = " ⚠" if obj.review_flags else ""
+        return f"{prefix}{obj.display_id} {obj.class_name}{warning}"
+    return f"{obj.display_id} {obj.class_name} ({obj.score:.2f})"
 
 
 def image_counter(markdown: bool = False) -> str:
@@ -53,13 +65,37 @@ def mask_box(obj):
     return [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
 
 
-def hover_data(objects, selected, label_boxes=(), focus=None, owner=None) -> str:
+_photo = None  # (image, file) of the last call to photo_file
+
+
+def photo_file(image) -> str:
+    """The photo as a JPEG in Gradio's cache. The same image gives the same file, so the browser
+    doesn't load it again."""
+    global _photo
+    if _photo is None or _photo[0] is not image or not os.path.exists(_photo[1]):
+        _photo = (image, save_pil_to_cache(image.convert("RGB"), get_upload_folder(), format="jpeg"))
+    return _photo[1]
+
+
+def drawing_attrs(image, objects, selected, points) -> str:
+    """What the page script needs to draw the masks over the photo: the color and selection of each
+    mask, the click points, and the image width and font size that the positions refer to."""
+    w = image.size[0]
+    masks = [[*color, int(o.object_id in selected)] for o, color in zip(objects, object_palette(w, objects))]
+    dots = [[int(x), int(y), int(label), number] for (x, y), label, number in points]
+    # The timestamp makes every update count, also one that undoes what the page drew in advance
+    return (f'data-masks="{esc(json.dumps(masks))}" data-points="{esc(json.dumps(dots))}" '
+            f'data-width="{w}" data-font="{label_font_size(w)}" data-stamp="{time.time()}"')
+
+
+def hover_data(objects, selected, label_boxes=(), focus=None, owner=None, drawing="") -> str:
     """HTML carrying which mask is shown at each pixel, for the hover script in app.py.
 
     It also carries where the mask numbers are drawn ([x0, y0, x1, y1, 1-based index], image pixels),
     so clicking a number selects its mask.
     `focus`: a mask ID the page should zoom to (sent as "x0,y0,x1,y1,timestamp").
     `owner`: the stacking map from the drawing (stack_masks), to avoid computing it twice.
+    `drawing`: drawing_attrs, when the page draws the masks (else they are already in the image).
 
     The map is a PNG where red + 256 * green is the 1-based index into the labels (0 = none).
     It matches the drawing: selected masks on top, smaller masks above bigger ones.
@@ -75,15 +111,17 @@ def hover_data(objects, selected, label_boxes=(), focus=None, owner=None) -> str
     h, w = owner.shape
     scale = min(1.0, HOVER_MAP_SIZE / max(h, w))
     small = owner[(np.arange(int(h * scale)) / scale).astype(int)][:, (np.arange(int(w * scale)) / scale).astype(int)] + 1
-    encoded = np.zeros((*small.shape, 3), dtype=np.uint8)
-    encoded[..., 0] = small % 256
-    encoded[..., 1] = small // 256
-
+    if len(objects) < 256:
+        # One byte per pixel, with a palette that turns it into the colors above: 3x less to compress
+        encoded = Image.fromarray(small.astype(np.uint8)).convert("P")
+        encoded.putpalette([v for i in range(256) for v in (i, 0, 0)])
+    else:
+        encoded = Image.fromarray(np.dstack([small % 256, small // 256, np.zeros_like(small)]).astype(np.uint8))
     buffer = io.BytesIO()
     # Fast compression: the map is mostly flat areas
-    Image.fromarray(encoded).save(buffer, format="PNG", compress_level=1)
+    encoded.save(buffer, format="PNG", compress_level=1)
     data_url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
-    labels = json.dumps([f"#{o.number} {o.class_name}" for o in objects], ensure_ascii=False)
+    labels = json.dumps([f"{o.display_id} {o.class_name}" for o in objects], ensure_ascii=False)
     badges = json.dumps([[x0, y0, x1, y1, i + 1] for x0, y0, x1, y1, i in label_boxes])
     box = next((mask_box(o) for o in objects if o.object_id == focus), None)
     # The timestamp makes the page zoom again even to the same box
@@ -91,7 +129,7 @@ def hover_data(objects, selected, label_boxes=(), focus=None, owner=None) -> str
     # data-refined: whether Refine Masks is up to date (Finish asks first when it isn't)
     return (f'<div class="hover-data" data-map="{data_url}" data-labels="{esc(labels)}" '
             f'data-badges="{esc(badges)}" data-focus="{focus_attr}" '
-            f'data-refined="{1 if controller.store.refined else 0}"></div>')
+            f'data-refined="{1 if controller.store.refined else 0}" {drawing}></div>')
 
 
 def selection_summary(ids, numbers) -> str:
@@ -108,7 +146,7 @@ def history_html(objects, selected) -> str:
     """
     clicks = controller.visible_clicks()
     if not clicks:
-        return '<div class="click-history empty">No clicks yet</div>'
+        return '<div class="click-history empty">No clicks yet</div>' + steps_html()
     index = {o.object_id: i for i, o in enumerate(objects)}
     numbers = {o.object_id: o.number for o in objects}
     by_id = {o.object_id: o for o in objects}
@@ -124,7 +162,7 @@ def history_html(objects, selected) -> str:
             f'data-owner="{index[c.obj_id] + 1}" data-x="{c.point[0]}" data-y="{c.point[1]}" '
             f'title="Selection: {esc(", ".join(f"#{numbers[s]}" for s in sel) or "none")}">'
             f'<span class="ch-step">{step}</span><span class="ch-sign">{sign}</span>'
-            f'<span class="ch-mask">#{obj.number} {esc(obj.class_name)}{" · auto" if c.auto else ""}</span>'
+            f'<span class="ch-mask">{esc(obj.display_id)} {esc(obj.class_name)}{" · auto" if c.auto else ""}</span>'
             f'<span class="ch-sel">sel: {esc(selection_summary(sel, numbers))}</span>'
             f'<span class="ch-actions">'
             f'<button data-action="select" title="Restore this selection">◎</button>'
@@ -132,7 +170,18 @@ def history_html(objects, selected) -> str:
             f'<button data-action="delete" title="Delete this click">✕</button>'
             f'</span></div>'
         )
-    return f'<div class="click-history">{"".join(rows)}</div>'
+    return f'<div class="click-history">{"".join(rows)}</div>' + steps_html()
+
+
+def steps_html() -> str:
+    """The undo steps, oldest first. The page script sends a click on ↶ as "undo,index"."""
+    rows = [f'<div class="op-row" data-index="{i}"><span class="ch-step">{i + 1}</span>'
+            f'<span class="ch-mask">{esc(s.label)}</span>'
+            f'<button data-action="undo" title="Go back to before this step (undoes the later ones too)">↶</button></div>'
+            for i, s in enumerate(controller.steps())]
+    body = "".join(rows) or "Nothing to undo"
+    return (f'<div class="op-title">Operations (Ctrl+Z: undo the last one)</div>'
+            f'<div class="op-history{"" if rows else " empty"}">{body}</div>')
 
 
 def stats_html(objects) -> str:
@@ -153,7 +202,7 @@ def stats_html(objects) -> str:
     )
     ranked = sorted(objects, key=lambda o: -areas[o.object_id])
     area_rows = "".join(
-        f"<tr><td>{rank}</td><td>#{o.number}</td><td>{esc(o.class_name)}</td>"
+        f"<tr><td>{rank}</td><td>{esc(o.display_id)}</td><td>{esc(o.class_name)}</td>"
         f"<td>{areas[o.object_id]:,}</td><td>{areas[o.object_id] / total:.2%}</td></tr>"
         for rank, o in enumerate(ranked, start=1)
     )
@@ -222,13 +271,21 @@ def render(selected_ids, focus=None, small_area=None):
     label_boxes = []
     owner = stack_masks([o.binary_mask for o in objects], controller.current_image.size[::-1],
                         {i for i, o in enumerate(objects) if o.object_id in selected})
-    image = draw_all_objects(controller.current_image, objects, selected, points=points,
-                             label_boxes=label_boxes, owner=owner)
     if small_area:
+        # The preview covers the masks, so here they are drawn into the image
+        image = draw_all_objects(controller.current_image, objects, selected, points=points,
+                                 label_boxes=label_boxes, owner=owner)
         image, _ = draw_small_preview(image, objects, selected, int(small_area))
+        drawing = ""
+    else:
+        image = photo_file(controller.current_image)
+        label_boxes = [[*map(int, box), i] for _, box, i in place_labels(
+            [o.binary_mask for o in objects], owner, [str(o.number) for o in objects],
+            load_font(label_font_size(controller.current_image.size[0])))]
+        drawing = drawing_attrs(controller.current_image, objects, selected, points)
     return (
         image,
-        hover_data(objects, selected, label_boxes, focus, owner),
+        hover_data(objects, selected, label_boxes, focus, owner, drawing),
         history_html(objects, selected),
         stats_html(objects),
     )
@@ -296,6 +353,20 @@ def on_open(selected_ids):
     return view(selected_ids)
 
 
+def select(label, before, after):
+    """A button that selects masks: show the new selection, undoable as one step."""
+    controller.record_selection(label, before, after)
+    return view(after)
+
+
+def on_select_all(selected_ids):
+    return select("Select All", selected_ids, list(controller.store.objects))
+
+
+def on_deselect_all(selected_ids):
+    return select("Deselect All", selected_ids, [])
+
+
 def on_select_classes(chosen, selected_ids):
     """"Select by classes" was ticked or unticked: add or remove those classes' masks,
     keeping the rest of the selection. Several classes can be on at once."""
@@ -306,14 +377,14 @@ def on_select_classes(chosen, selected_ids):
     added, removed = chosen - before, before - chosen
     selected |= {o.object_id for o in objects if o.class_name in added}
     selected -= {o.object_id for o in objects if o.class_name in removed}
-    return view(list(selected))
+    return select("Select by class", selected_ids, list(selected))
 
 
-def on_select_score(max_score):
+def on_select_score(max_score, selected_ids=None):
     """Select exactly the masks scoring at most `max_score` (to review or delete them)."""
     selected = controller.objects_with_score(float(max_score))
     gr.Info(f"{len(selected)} mask(s) with score ≤ {float(max_score):.2f}")
-    return view(selected)
+    return select("Select low confs", selected_ids, selected)
 
 
 def on_select_duplicates(min_iou, selected_ids):
@@ -327,16 +398,25 @@ def on_select_duplicates(min_iou, selected_ids):
                       for d, k, iou in sorted(duplicates, key=lambda t: numbers[t[0]]))
     gr.Info(f"Selected {len(duplicates)} duplicate(s), lower score of each pair: {pairs}. "
             "Press Delete Selected to remove them.")
-    return view([d for d, _, _ in duplicates])
+    return select("Select dupes", selected_ids, [d for d, _, _ in duplicates])
 
 
-def refine_at(point, selected_ids, include: bool):
+def refine_at(point, selected_ids, include: bool, radius=0):
     """Refine the selected mask nearest to the point."""
     if not controller.store.objects: raise gr.Error("No masks on this image. Run inference first.")
     if not selected_ids: raise gr.Error("Select the masks to refine (or Select All).")
     target_id = controller.find_nearest_object(point, among=selected_ids)
     if target_id is None: raise gr.Error("None of the selected masks exists anymore. Refresh the editor.")
-    controller.refine_object(target_id, point, 1 if include else 0, selected_ids)
+    display=controller.store.objects[target_id].display_id
+    if radius and len(set(selected_ids))!=1:
+        raise gr.Error("Select exactly one mask for the pixel brush.")
+    if controller.offline_edit and not radius:
+        raise gr.Error("Select Brush + or Brush −; neural refinement is disabled.")
+    with controller.step(f"{'Brush' if radius else 'Click'} {'+' if include else '−'} on {display}", selected_ids):
+        if radius:
+            controller.paint_mask(target_id,point,include,radius)
+        else:
+            controller.refine_object(target_id,point,1 if include else 0,selected_ids)
     return render(selected_ids)
 
 
@@ -372,14 +452,14 @@ def on_number_click(data, selected_ids):
 
 def on_click(evt: gr.SelectData, selected_ids, mode):
     """Left click: refine with the chosen click mode."""
-    return refine_at([int(evt.index[0]), int(evt.index[1])], selected_ids, "Include" in mode)
+    return refine_at([int(evt.index[0]), int(evt.index[1])], selected_ids, "Include" in mode, 5 if "Brush" in mode else 0)
 
 
 def on_right_click(data, selected_ids, mode):
     """Right click, sent by the page script as "x,y,timestamp": the opposite of the click mode."""
     if not data: return tuple(gr.skip() for _ in range(RENDER_LEN))
     x, y = (int(float(v)) for v in data.split(",")[:2])
-    return refine_at([x, y], selected_ids, "Include" not in mode)
+    return refine_at([x, y], selected_ids, "Include" not in mode, 5 if "Brush" in mode else 0)
 
 
 def on_history_action(data, selected_ids):
@@ -387,18 +467,20 @@ def on_history_action(data, selected_ids):
     if not data: return no_change()
     action, index = data.split(",")[:2]
     index = int(index)
+    if action == "undo": return on_undo(selected_ids, index)
     if not 0 <= index < len(controller.store.clicks): return view(selected_ids)
     if action == "select":
         return view(controller.store.clicks[index].selected)
-    controller.edit_click(index, action)
+    with controller.step("Flip click" if action == "flip" else "Delete click", selected_ids):
+        controller.edit_click(index, action)
     return view(selected_ids)
 
 
 def on_refine_masks(selected_ids, progress=gr.Progress()):
     """Refine Masks: center include point + SAM, then hole filling, for every mask."""
     if not controller.store.objects: raise gr.Error("No masks on this image.")
-    stats = controller.refine_masks(progress)
-    controller.auto_save()
+    with controller.step("Refine Masks", selected_ids, save=True):
+        stats = controller.refine_masks(progress)
     gr.Info(f"Refined {stats['masks']} mask(s): {stats['sam']} with a center point, "
             f"{stats['filled_px']:,} px of holes filled.")
     return view(selected_ids)
@@ -409,18 +491,88 @@ def on_find_similar(selected_ids, use_deleted):
     from . import inference
     if inference.TEXT_MODEL != "sam3":
         raise gr.Error(f"Find Similar uses SAM3's exemplars; the app was started with --model {inference.TEXT_MODEL}.")
+    if controller.offline_edit:
+        raise gr.Error("Find Similar needs a SAM3 model. Offline editor did not load one.")
     if not selected_ids: raise gr.Error("Select one or more masks to use as examples.")
     n_neg = len(controller.store.deleted) if use_deleted else 0
-    result = controller.find_similar(selected_ids, use_deleted=bool(use_deleted))
+    with controller.step("Find Similar", selected_ids, save=True):
+        result = controller.find_similar(selected_ids, use_deleted=bool(use_deleted))
     added = result["added"]
     examples = f"{len(selected_ids)} example(s)" + (f", {n_neg} deleted as negatives" if n_neg else "")
     if not added:
         gr.Info(f"Nothing new found: {result['found']} result(s), all matching masks already here "
                 f"or in Deleted ({examples}).")
         return view(selected_ids)
-    controller.auto_save()
     gr.Info(f"Added {len(added)} new mask(s) ({result['found']} found; {examples}). They are selected for review.")
     return view(added)
+
+
+def require_api_key():
+    if not nanobanana.api_key():
+        raise gr.Error("No Gemini API key yet: enter one under \"Nano Banana 3 key\".")
+
+
+def on_split(selected_ids, confirmed="yes"):
+    """Split into objects: one paid call to Nano Banana 3 replaces the selected masks by the single
+    objects it finds in their area."""
+    if confirmed != "yes": return no_change()
+    objects = [o for o in controller.sorted_objects() if o.object_id in set(selected_ids or [])]
+    if not objects: raise gr.Error("Select the masks that hold several objects, or miss some.")
+    classes = sorted({o.class_name for o in objects})
+    if len(classes) > 1: raise gr.Error(f"Select masks of one class only (now: {', '.join(classes)}).")
+    if controller.offline_edit:
+        raise gr.Error("Paid model actions are disabled in the offline editor.")
+    if any(o.parent_id is not None for o in objects):
+        raise gr.Error("Re-cut and split are disabled for hierarchical masks; use the pixel brush.")
+    require_api_key()
+    old = [o.object_id for o in objects]
+    try:
+        masks = nanobanana.split(controller.current_image,
+                                 np.logical_or.reduce([o.binary_mask for o in objects]), classes[0])
+    except Exception as e:
+        raise gr.Error(f"Nano Banana 3: {e}")
+    with controller.step(f"Split {len(old)} mask(s)", selected_ids, save=True):
+        new = controller.replace_with(old, masks, classes[0])
+    if not new:
+        gr.Warning("Nano Banana 3 found no new objects there: left as before.")
+        return view(selected_ids)
+    gr.Info(f"Replaced {len(old)} mask(s) by {len(new)}. The old ones are in Deleted; Undo brings them back.")
+    return view(new)
+
+
+def on_recut(selected_ids, confirmed="yes", progress=gr.Progress()):
+    """Re-cut: ask Nano Banana 3 for a new outline of each selected mask, one paid call per mask."""
+    # The confirmation popup's answer: it says what is sent and that it costs money
+    if confirmed != "yes": return no_change()
+    objects = [o for o in controller.sorted_objects() if o.object_id in set(selected_ids or [])]
+    if not objects: raise gr.Error("Select the masks that are cut out badly.")
+    if controller.offline_edit:
+        raise gr.Error("Paid model actions are disabled in the offline editor.")
+    if any(o.parent_id is not None for o in objects):
+        raise gr.Error("Re-cut and split are disabled for hierarchical masks; use the pixel brush.")
+    require_api_key()
+    done, missed, error = [], [], None
+    with controller.step(f"Re-cut {len(objects)} mask(s)", selected_ids, save=True):
+        for i, obj in enumerate(objects):
+            progress((i, len(objects)), desc=f"Nano Banana 3: #{obj.number}")
+            try:
+                mask = nanobanana.recut(controller.current_image, obj.binary_mask, obj.class_name,
+                                        [o.binary_mask for o in controller.sorted_objects() if o is not obj])
+            except Exception as e:
+                # Keep the masks that were already paid for
+                error = f"Nano Banana 3 stopped at #{obj.number}: {e}"
+                print(f"❌ {error}")
+                break
+            if mask is None:
+                missed.append(obj.number)
+                continue
+            controller.replace_mask(obj.object_id, mask)
+            done.append(obj.number)
+    if error and not done: raise gr.Error(error)
+    if error: gr.Warning(error)
+    if missed: gr.Warning(f"No matching object returned for {', '.join(f'#{n}' for n in missed)}: left as before.")
+    if done: gr.Info(f"Re-cut {', '.join(f'#{n}' for n in done)}. Check the outlines; Undo brings the old ones back.")
+    return view(selected_ids)
 
 
 def on_small_preview(min_area, selected_ids):
@@ -433,11 +585,11 @@ def on_remove_small(min_area, selected_ids):
     min_area = int(min_area or 0)
     if not selected_ids: raise gr.Error("Select the masks to clean (or Select All).")
     if min_area <= 0: raise gr.Error("Set the size slider above 0.")
-    stats = controller.remove_small_regions(selected_ids, min_area)
+    with controller.step(f"Remove small bits < {min_area:,} px", selected_ids, save=True):
+        stats = controller.remove_small_regions(selected_ids, min_area)
     if not stats["regions"]:
         gr.Info(f"No bits smaller than {min_area:,} px in the selected masks.")
         return view(selected_ids)
-    controller.auto_save()
     msg = f"Removed {stats['regions']} bit(s), {stats['px']:,} px, from {stats['masks']} mask(s)."
     if stats["deleted"]:
         msg += f" {len(stats['deleted'])} mask(s) were only small bits and moved to Deleted."
@@ -445,15 +597,23 @@ def on_remove_small(min_area, selected_ids):
     return view(selected_ids)
 
 
-def on_undo(selected_ids):
-    controller.undo_last_refinement()
-    return render(selected_ids)
+def on_undo(selected_ids, index=None):
+    """Undo button, Ctrl+Z, or ↶ on a row of the operations (`index`: back to before that one)."""
+    step = controller.undo(index)
+    if step: return view(step.selected)
+    # A loaded project has no steps, but its clicks can still be undone one by one
+    if index is None and controller.visible_clicks():
+        controller.undo_last_refinement()
+    else:
+        gr.Info("Nothing to undo.")
+    return view(selected_ids or [])
 
 
 def on_revert(selected_ids):
     if not selected_ids: raise gr.Error("Select the masks to revert.")
-    for obj_id in selected_ids:
-        controller.revert_object(obj_id)
+    with controller.step(f"Revert {len(selected_ids)} mask(s)", selected_ids):
+        for obj_id in selected_ids:
+            controller.revert_object(obj_id)
     return render(selected_ids)
 
 
@@ -461,22 +621,22 @@ def on_delete(selected_ids, confirmed="yes"):
     # The confirmation popup's answer
     if confirmed != "yes": return no_change()
     if not selected_ids: raise gr.Error("Select the masks to delete.")
-    controller.delete_objects(selected_ids)
-    controller.auto_save()
+    with controller.step(f"Delete {len(selected_ids)} mask(s)", selected_ids, save=True):
+        controller.delete_objects(selected_ids)
     gr.Info(f"Moved {len(selected_ids)} mask(s) to Deleted.")
     return view(None)
 
 
 def on_restore(deleted_ids, selected_ids):
     if not deleted_ids: raise gr.Error("Check the deleted masks to restore.")
-    controller.restore_objects(deleted_ids)
-    controller.auto_save()
+    with controller.step(f"Restore {len(deleted_ids)} mask(s)", selected_ids or [], save=True):
+        controller.restore_objects(deleted_ids)
     return view(list(selected_ids or []) + list(deleted_ids))
 
 
 def on_renumber(selected_ids, confirmed="yes"):
     # The confirmation popup's answer
     if confirmed != "yes": return no_change()
-    controller.renumber()
-    controller.auto_save()
+    with controller.step("Renumber", selected_ids or [], save=True):
+        controller.renumber()
     return view(selected_ids)

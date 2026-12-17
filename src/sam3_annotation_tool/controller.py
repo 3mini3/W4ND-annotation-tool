@@ -1,8 +1,20 @@
 from .schemas import ClickRecord, GlobalStore, ObjectState, PointClick, PromptItem, SelectorInput, ProjectState
-from .inference import search_objects, segment_points, refine_object
+def search_objects(*args,**kwargs):
+    from .inference import search_objects as run
+    return run(*args,**kwargs)
+
+def segment_points(*args,**kwargs):
+    from .inference import segment_points as run
+    return run(*args,**kwargs)
+
+def refine_object(*args,**kwargs):
+    from .inference import refine_object as run
+    return run(*args,**kwargs)
 from .dataset_manager import DatasetManager
 from .view_helpers import draw_candidates
+from . import history
 from .utils import fill_holes, join_contours, mask_bbox, mask_box_xyxy, mask_iou, region_count, small_regions
+from contextlib import contextmanager
 from PIL import Image
 import numpy as np
 import yaml
@@ -39,6 +51,7 @@ def last_project(folder: str) -> str:
 class AppController:
     def __init__(self):
         self.store = GlobalStore()
+        self.offline_edit = False
         self.current_image = None # PIL Image
         self.current_image_path = None # Path to current image
         
@@ -150,6 +163,60 @@ class AppController:
         if class_name and class_name not in self.project.class_name_history:
             self.project.class_name_history.append(class_name)
 
+    @contextmanager
+    def step(self, label: str, selected: list[str] = None, save: bool = False):
+        """Run one operation on the current image as a single undo step: `with controller.step(...)`.
+
+        `selected`: the selection before it, which undo brings back (None = every mask).
+        `save`: auto-save afterwards. An operation that fails halfway is taken back completely;
+        one that changed nothing leaves no step."""
+        store = self.store
+        before = history.copy_state(store)
+        try:
+            yield
+        except Exception:
+            if history.changed(store, before): history.restore(store, before)
+            raise
+        if not history.changed(store, before): return
+        self._add_step(history.Step(label, None if selected is None else list(selected),
+                                    history.pack(before), save))
+        if save: self.auto_save()
+
+    def record_selection(self, label: str, before: list[str], after: list[str]):
+        """Make a button that only selects masks undoable. Repeating it (a slider) is one step."""
+        if set(before or []) == set(after or []): return
+        steps = self.store._steps
+        if steps and steps[-1].state is None and steps[-1].label == label: return
+        self._add_step(history.Step(label, list(before or [])))
+
+    def _add_step(self, step):
+        steps = self.store._steps
+        steps.append(step)
+        del steps[:-history.MAX_STEPS]
+
+    def steps(self) -> list:
+        """The undo steps of the current image, newest last."""
+        return list(self.store._steps)
+
+    def undo(self, index: int = None, changes_only: bool = False):
+        """Go back to before the newest step, or before step `index` (undoing all later ones too).
+        `changes_only`: the newest step that changed masks, not just the selection.
+        Returns the step (its `selected` is the selection to show), or None if there is none."""
+        steps = self.store._steps
+        if changes_only:
+            index = max((i for i, s in enumerate(steps) if s.state is not None), default=-1)
+        elif index is None:
+            index = len(steps) - 1
+        if not 0 <= index < len(steps): return None
+        undone = steps[index:]
+        del steps[index:]
+        oldest = next((s for s in undone if s.state is not None), None)
+        if oldest:
+            self.known_labels() # Labels that only the undone step used keep their number keys
+            history.restore(self.store, history.unpack(oldest.state))
+            if any(s.saved for s in undone): self.auto_save()
+        return undone[0]
+
     def search_and_add(self, class_name: str, search_boxes: list[list[int]] = [], search_labels: list[int] = [], class_name_override: str = None, crop_box: list[int] = None):
         self.update_history(class_name, class_name_override)
         if self.current_image is None: return []
@@ -259,6 +326,7 @@ class AppController:
         for o, (y0, y1, x0, x1), area in info:
             match = None
             for k, (ky0, ky1, kx0, kx1), karea in kept:
+                if o.parent_id is not None or k.parent_id is not None:continue
                 # Skip pairs whose boxes don't touch, and compare the rest inside their joint box
                 if ky0 >= y1 or y0 >= ky1 or kx0 >= x1 or x0 >= kx1: continue
                 # IoU can't reach the threshold when the areas differ too much
@@ -278,13 +346,25 @@ class AppController:
         return duplicates
 
     def delete_objects(self, obj_ids: list[str]):
-        """Move objects to the deleted list."""
+        """Move objects to the deleted list without orphaning imported child IDs."""
+        chosen=set(obj_ids)
+        removed={o.parent_id for i,o in self.store.objects.items() if i in chosen and
+                 o.parent_id is not None and o.part_index==0}
+        if any(o.parent_id in removed and o.part_index and i not in chosen
+               for i,o in self.store.objects.items()):
+            raise ValueError("Select the parent's active parts too before moving it to Deleted.")
         for obj_id in obj_ids:
             if obj_id in self.store.objects:
                 self.store.deleted[obj_id] = self.store.objects.pop(obj_id)
 
     def restore_objects(self, obj_ids: list[str]):
-        """Move objects back from the deleted list."""
+        """Move objects back without restoring a part alone to a missing parent."""
+        chosen=set(obj_ids)
+        active_parents={o.parent_id for o in self.store.objects.values() if o.parent_id and o.part_index==0}
+        restoring={o.parent_id for i,o in self.store.deleted.items() if i in chosen and o.parent_id and o.part_index==0}
+        if any(o.parent_id and o.part_index and o.parent_id not in active_parents|restoring
+               for i,o in self.store.deleted.items() if i in chosen):
+            raise ValueError("Restore the parent mask with its part.")
         for obj_id in obj_ids:
             if obj_id in self.store.deleted:
                 self.store.objects[obj_id] = self.store.deleted.pop(obj_id)
@@ -323,25 +403,64 @@ class AppController:
         """Record a click on a mask and refine it. `selected_ids`: the selection at that moment."""
         if obj_id not in self.store.objects: return None
         if self.current_image is None: return None
+        if self.offline_edit: raise ValueError("SAM inference is disabled in offline editor mode. Select a Brush mode.")
         self.store.clicks.append(ClickRecord(
             obj_id=obj_id, point=list(point), label=label,
             selected=list(selected_ids) if selected_ids is not None else [obj_id]
         ))
         return self._apply_clicks(obj_id)
 
-    def _apply_clicks(self, obj_id: str):
-        """Rebuild an object's points from the click history and refine its mask again."""
-        obj = self.store.objects[obj_id]
-        self.store.refined = False # The mask changes: Refine Masks is due again
-        clicks = [c for c in self.store.clicks if c.obj_id == obj_id]
-        obj.input_points = [list(c.point) for c in clicks]
-        obj.input_labels = [c.label for c in clicks]
-        if not clicks:
-            obj.binary_mask = obj.initial_mask
-            return obj.binary_mask
+    def paint_mask(self, obj_id, point, include, radius=5):
+        if obj_id not in self.store.objects or self.current_image is None:
+            raise ValueError("Select one mask before painting.")
+        x,y=map(int,point)
+        w,h=self.current_image.size
+        if not 0<=x<w or not 0<=y<h or not 1<=int(radius)<=64:
+            raise ValueError("Brush center or radius is outside allowed range.")
+        if self.offline_edit and any(c.obj_id==obj_id and not c.brush_radius for c in self.store.clicks):
+            raise ValueError("Reopen normally to replay this mask's prior SAM clicks.")
+        self.store.clicks.append(ClickRecord(obj_id=obj_id,point=[x,y],label=int(bool(include)),
+                                            selected=[obj_id],brush_radius=int(radius)))
+        return self._apply_clicks(obj_id)
 
-        print(f"Refining {obj_id}: Points={obj.input_points}, Labels={obj.input_labels}")
-        obj.binary_mask = refine_object(self.current_image, obj)
+    def _restrict_hierarchy(self, obj, mask):
+        if obj.parent_id is None:return np.asarray(mask,dtype=bool)
+        result=np.asarray(mask,dtype=bool).copy()
+        for other in self.store.objects.values():
+            if other.object_id==obj.object_id or other.parent_id is None:continue
+            if obj.part_index:
+                if other.parent_id==obj.parent_id:
+                    if not other.part_index: result &= other.binary_mask
+                    else: result &= ~other.binary_mask
+            elif not other.part_index and other.parent_id!=obj.parent_id:
+                result &= ~other.binary_mask
+            elif other.parent_id==obj.parent_id and other.part_index:
+                result |= other.binary_mask
+        return result
+
+    def _apply_clicks(self, obj_id: str):
+        """Replay native SAM prompts, then exact manual paint corrections."""
+        obj = self.store.objects[obj_id]
+        self.store.refined = False
+        clicks = [c for c in self.store.clicks if c.obj_id == obj_id]
+        sam_clicks = [c for c in clicks if not c.brush_radius]
+        obj.input_points = [list(c.point) for c in sam_clicks]
+        obj.input_labels = [c.label for c in sam_clicks]
+        if sam_clicks:
+            if self.offline_edit:
+                # Manual paint remains possible on an existing model-refined mask.
+                # Offline mode does not replay historical neural passes.
+                if obj.parent_id is None:
+                    raise ValueError("This mask has SAM clicks; reopen normally to replay their history.")
+                raise ValueError("A mask with SAM clicks needs normal mode before further edits.")
+            base=refine_object(self.current_image,obj)
+        else:
+            base=obj.initial_mask
+        result=np.asarray(base,dtype=np.uint8).copy()
+        for c in clicks:
+            if c.brush_radius:
+                cv2.circle(result,tuple(c.point),c.brush_radius,c.label,-1)
+        obj.binary_mask=self._restrict_hierarchy(obj,result>0)
         return obj.binary_mask
 
     def visible_clicks(self) -> list[tuple[int, ClickRecord]]:
@@ -471,6 +590,8 @@ class AppController:
         objects = sorted((self.store.objects[i] for i in dict.fromkeys(obj_ids) if i in self.store.objects),
                          key=lambda o: o.number)
         if len(objects) < 2: return None
+        if any(o.parent_id is not None for o in objects):
+            raise ValueError("Merge of hierarchical masks is disabled; edit each part or parent independently.")
         target, others = objects[0], objects[1:]
         merged = {o.object_id for o in objects}
         # Everything undo_merge needs to put it back
@@ -496,6 +617,33 @@ class AppController:
         self.delete_objects([o.object_id for o in others])
         return target.object_id
 
+    def replace_mask(self, obj_id: str, mask: np.ndarray):
+        """Give an object a new outline from Nano Banana 3. Its clicks refined the old one: they go."""
+        obj = self.store.objects[obj_id]
+        ys, xs = np.nonzero(mask)
+        obj.binary_mask = mask
+        obj.initial_mask = mask
+        obj.anchor_box = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+        obj.input_points, obj.input_labels = [], []
+        obj.recut = True
+        self.store.clicks = [c for c in self.store.clicks if c.obj_id != obj_id]
+        self.store.refined = False
+
+    def replace_with(self, obj_ids: list[str], masks: list[np.ndarray], class_name: str, min_iou: float = 0.5) -> list[str]:
+        """Put new objects from Nano Banana 3 in place of these ones, which go to Deleted.
+        Those that another mask of the image already covers are left out. Returns the new IDs."""
+        kept = [o.binary_mask for i, o in self.store.objects.items() if i not in obj_ids]
+        new = []
+        for mask in masks:
+            if any(mask_iou(mask, k) >= min_iou for k in kept): continue
+            ys, xs = np.nonzero(mask)
+            box = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+            new.append(ObjectState(score=1.0, class_name=class_name, anchor_box=box, binary_mask=mask,
+                                   initial_mask=mask, recut=True))
+        if not new: return []
+        self.delete_objects(obj_ids)
+        return self.add_candidates_to_store(new, range(len(new)))
+
     def undo_merge(self):
         """Undo the newest merge on this image: the kept mask gets its old shape back and the
         merged ones return from the deleted list. Returns the record, or None if there is none.
@@ -518,14 +666,16 @@ class AppController:
         """Post-processing for every mask of the image (Refine Masks), safe to repeat:
 
         1. An include point at the center of the mask's visible part (where its number is drawn),
-           then SAM again. Skipped when an include point is already there, and for masks made
-           of several regions (merged masks), which SAM would turn into one.
+           then SAM again. Skipped when an include point is already there, for masks made
+           of several regions (merged masks), which SAM would turn into one, and for masks
+           re-cut by Nano Banana 3, which SAM got wrong before.
         2. Morphological hole filling (closing, then enclosed holes).
 
         Returns counts: {"masks", "sam", "filled_px"}.
         """
         from .view_helpers import inner_point, stack_masks
-        objects = self.sorted_objects()
+        if self.offline_edit:raise ValueError("Bulk SAM3 refinement is unavailable in the offline editor.")
+        objects = [o for o in self.sorted_objects() if o.parent_id is None]
         stats = {"masks": len(objects), "sam": 0, "filled_px": 0}
         if self.current_image is None or not objects: return stats
         owner = stack_masks([o.binary_mask for o in objects], self.current_image.size[::-1])
@@ -539,7 +689,7 @@ class AppController:
                       or inner_point(obj.binary_mask[y0:y1, x0:x1], (x0, y0)))
             have = [c for c in self.store.clicks if c.obj_id == obj.object_id and c.label == 1]
             close = any(abs(c.point[0] - center[0]) <= near and abs(c.point[1] - center[1]) <= near for c in have)
-            if not close and region_count(obj.binary_mask) == 1:
+            if not close and not obj.recut and region_count(obj.binary_mask) == 1:
                 self.store.clicks.append(ClickRecord(obj_id=obj.object_id, point=list(center), label=1,
                                                      selected=[obj.object_id], auto=True))
                 self._apply_clicks(obj.object_id)
@@ -568,7 +718,7 @@ class AppController:
             if np.array_equal(small, obj.binary_mask.astype(bool)):
                 stats["deleted"].append(obj_id)
                 continue
-            obj.binary_mask = obj.binary_mask.astype(bool) & ~small
+            obj.binary_mask = self._restrict_hierarchy(obj,obj.binary_mask.astype(bool) & ~small)
             stats["masks"] += 1
         if stats["deleted"]:
             self.delete_objects(stats["deleted"])
@@ -748,6 +898,7 @@ class AppController:
         import os
         import shutil
         from .utils import mask_to_polygons
+        from .native_parts import encode_mask
         
         # Ensure current state is saved
         if self.current_image_path:
@@ -793,6 +944,7 @@ class AppController:
             "label_map": self.project.label_map,
             "annotations": {},
             "deleted": {}, # Deleted masks per image, kept until renumbered
+            "import_review": {},
             "clicks": {}, # Refinement click history per image
             "refined": [] # Images where Refine Masks is up to date
         }
@@ -814,10 +966,16 @@ class AppController:
                     "anchor_box": obj.anchor_box,
                     "input_points": obj.input_points,
                     "input_labels": obj.input_labels,
-                    "polygons": mask_to_polygons(obj.binary_mask)
+                    "recut": obj.recut,
+                    **({"mask_png": encode_mask(obj.binary_mask),
+                        "initial_png": encode_mask(obj.initial_mask if obj.initial_mask is not None else obj.binary_mask),
+                        "parent_id":obj.parent_id,"part_index":obj.part_index,"review_flags":obj.review_flags}
+                       if obj.parent_id is not None or any(c.obj_id==obj_id and c.brush_radius for c in store.clicks)
+                       else {"polygons": mask_to_polygons(obj.binary_mask)})
                 } for obj_id, obj in objects.items()}
 
             data["annotations"][new_key] = objects_to_data(store.objects)
+            if store.import_review:data["import_review"][new_key]=store.import_review
             if store.deleted:
                 data["deleted"][new_key] = objects_to_data(store.deleted)
             if store.clicks:
@@ -826,8 +984,12 @@ class AppController:
                 data["refined"].append(new_key)
             
         try:
-            with open(file_path, 'w') as f:
-                json.dump(data, f, indent=2)
+            import tempfile
+            with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=base_dir or ".",
+                                             suffix=".json.tmp",delete=False) as f:
+                tmp_path=f.name
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            os.replace(tmp_path,file_path)
             
             # Update active project path
             self.active_project_path = file_path
@@ -842,9 +1004,10 @@ class AppController:
         import json
         import os
         from .utils import polygons_to_mask
+        from .native_parts import decode_mask
         
         try:
-            with open(file_path, 'r') as f:
+            with open(file_path, 'r',encoding='utf-8-sig') as f:
                 data = json.load(f)
         except Exception as e:
             return False, f"Failed to load file: {e}"
@@ -857,8 +1020,8 @@ class AppController:
             abs_path = os.path.abspath(os.path.join(base_dir, rel_path))
             loaded_playlist.append(abs_path)
             
-        # Restore Project State
-        self.project = ProjectState(
+        # Rebuild without mutating the current editor if an exact mask is corrupt.
+        loaded_project = ProjectState(
             playlist=loaded_playlist,
             current_index=data.get("current_index", -1),
             prompt_history=data.get("prompt_history", []),
@@ -873,7 +1036,7 @@ class AppController:
         refined_keys = set(data.get("refined", []))
         for rel_path, objects_data in data.get("annotations", {}).items():
             abs_path = os.path.abspath(os.path.join(base_dir, rel_path))
-            store = GlobalStore(image_path=abs_path)
+            store = GlobalStore(image_path=abs_path,import_review=data.get("import_review",{}).get(rel_path,{}))
             
             # Need image size to restore masks
             try:
@@ -889,7 +1052,8 @@ class AppController:
                 for obj_id, obj_data in objects_data.items():
                     # Reconstruct mask
                     polygons = obj_data.get("polygons", [])
-                    mask = polygons_to_mask(polygons, w, h)
+                    mask = decode_mask(obj_data["mask_png"],(w,h)) if "mask_png" in obj_data else polygons_to_mask(polygons,w,h)
+                    initial = decode_mask(obj_data["initial_png"],(w,h)) if "initial_png" in obj_data else mask.copy()
 
                     objects[obj_id] = ObjectState(
                         object_id=obj_data["object_id"],
@@ -898,14 +1062,21 @@ class AppController:
                         class_name=obj_data["class_name"],
                         anchor_box=obj_data["anchor_box"],
                         binary_mask=mask,
-                        initial_mask=mask.copy(), # Assume loaded state is initial
+                        initial_mask=initial,
+                        parent_id=obj_data.get("parent_id"),
+                        part_index=obj_data.get("part_index"),
+                        review_flags=obj_data.get("review_flags",[]),
                         input_points=obj_data.get("input_points", []),
-                        input_labels=obj_data.get("input_labels", [])
+                        input_labels=obj_data.get("input_labels", []),
+                        recut=obj_data.get("recut", False)
                     )
                 return objects
 
-            store.objects = data_to_objects(objects_data)
-            store.deleted = data_to_objects(deleted_data.get(rel_path, {}))
+            try:
+                store.objects = data_to_objects(objects_data)
+                store.deleted = data_to_objects(deleted_data.get(rel_path, {}))
+            except Exception as e:
+                return False, f"Invalid mask in project: {e}"
             store.refined = rel_path in refined_keys
             if rel_path in clicks_data:
                 store.clicks = [ClickRecord(**c) for c in clicks_data[rel_path]]
@@ -921,8 +1092,11 @@ class AppController:
                 for number, obj in enumerate(store.objects.values(), start=1):
                     obj.number = number
 
-            self.project.annotations[abs_path] = store
-            
+            loaded_project.annotations[abs_path] = store
+
+        self.project=loaded_project
+        self.current_image,self.current_image_path=None,None
+        self.store=GlobalStore()
         # Load current image
         if self.project.current_index >= 0:
             self.load_image_at_index(self.project.current_index)

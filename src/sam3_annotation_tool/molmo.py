@@ -12,7 +12,6 @@ import os
 from typing import Optional
 
 import numpy as np
-import torch
 from PIL import Image
 
 from .schemas import ObjectState
@@ -61,6 +60,7 @@ def _embeddings_on_cpu(model):
     Molmo3's embedding concatenates its two tables on every call: a full copy of the
     vocabulary, on the GPU, each step. Looking up only the rows needed, on the CPU,
     saves that spike and the table itself; it's a lookup, so the CPU is fast enough."""
+    import torch
     import types
     import torch.nn.functional as F
     wte = model.model.transformer.wte
@@ -93,6 +93,7 @@ def load(model_name: str):
     quantized model under local_models/ (4-bit 8B: ~6.7 GB on disk). Quantized models keep
     their word embeddings on the CPU (see _embeddings_on_cpu). Later starts load that copy: faster,
     and it skips reading the fp32 files (on Windows that has crashed now and then)."""
+    import torch
     global _MODEL, _PROCESSOR
     if _MODEL is not None: return _MODEL, _PROCESSOR
     from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -143,6 +144,7 @@ def load(model_name: str):
 
 def _ask(model, processor, image: Image.Image, prompt: str) -> dict:
     """One question about one image; the decoded answer (its "multi_modal" list holds the masks)."""
+    import torch
     messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt}]}]
     inputs = processor.apply_chat_template(messages, images=[image], tokenize=True, return_tensors="pt")
     # Not model.device: that is the first parameter's, the word embeddings may be on the CPU
@@ -179,6 +181,7 @@ def answer_to_objects(answer: dict, processor, class_name: str, image_size, offs
 
 def search(model_name: str, image: Image.Image, searches, crop_box=None) -> list[ObjectState]:
     """Text-prompt segmentation with Molmo3. `searches`: [(prompt text, class name), ...]."""
+    import torch
     model, processor = load(model_name)
     image = image.convert("RGB")
     full_size = image.size

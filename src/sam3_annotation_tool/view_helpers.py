@@ -60,6 +60,27 @@ def five_coloring(masks, gap=3, colors=5):
         out[i] = used.index(min(used))
     return out
 
+_last_coloring = None  # (masks, gap, result) of the last call to cached_coloring
+
+def cached_coloring(masks, gap):
+    """five_coloring, kept until a mask changes: selecting masks must not recompute it.
+    Masks are never edited in place, so the same array means the same mask."""
+    global _last_coloring
+    if _last_coloring:
+        old, old_gap, result = _last_coloring
+        if old_gap == gap and len(old) == len(masks) and all(a is b for a, b in zip(old, masks)):
+            return result
+    result = five_coloring(masks, gap)
+    _last_coloring = (list(masks), gap, result)
+    return result
+
+def object_palette(image_width, objects):
+    """The editor color of each object."""
+    return [FIVE_COLORS[k] for k in cached_coloring([o.binary_mask for o in objects], max(3, image_width // 300))]
+
+def label_font_size(image_width):
+    return max(11, image_width // 140) # Small numbers: they cover less of the masks
+
 def stack_masks(masks, shape, on_top=None):
     """Return a map of which mask is visible at each pixel (-1 = none).
 
@@ -88,6 +109,22 @@ def inner_point(region, offset=(0, 0)):
     y, x = np.unravel_index(distance.argmax(), distance.shape)
     return int(x + x0 + offset[0]), int(y + y0 + offset[1])
 
+def place_labels(masks, owner, labels, font):
+    """Where each mask's label goes, on its visible part: [(center point, [x0, y0, x1, y1], mask index)]."""
+    draw = ImageDraw.Draw(Image.new("L", (1, 1))) # Only measures text
+    placed = []
+    for i, mask in enumerate(masks):
+        bounds = mask_bbox(mask) if mask is not None else None
+        if bounds is None: continue
+        y0, y1, x0, x1 = bounds
+        # A mask that is completely covered is labeled where it would be
+        point = (inner_point(owner[y0:y1, x0:x1] == i, (x0, y0))
+                 or inner_point(mask[y0:y1, x0:x1], (x0, y0)))
+        if point is None: continue
+        b = draw.textbbox(point, labels[i], font=font, anchor="mm")
+        placed.append((point, [b[0]-4, b[1]-4, b[2]+4, b[3]+4], i))
+    return placed
+
 def draw_masks(image, masks, colors, alphas, labels, text_colors, font, on_top=None, label_boxes=None, owner=None):
     """Draw masks, then a label on the visible part of each one.
 
@@ -111,15 +148,7 @@ def draw_masks(image, masks, colors, alphas, labels, text_colors, font, on_top=N
     out_img = Image.fromarray(base)
 
     draw = ImageDraw.Draw(out_img)
-    for i, mask in enumerate(masks):
-        if boxes[i] is None: continue
-        y0, y1, x0, x1 = boxes[i]
-        # A mask that is completely covered is labeled where it would be
-        point = (inner_point(owner[y0:y1, x0:x1] == i, (x0, y0))
-                 or inner_point(mask[y0:y1, x0:x1], (x0, y0)))
-        if point is None: continue
-        bbox = draw.textbbox(point, labels[i], font=font, anchor="mm")
-        box = [bbox[0]-4, bbox[1]-4, bbox[2]+4, bbox[3]+4]
+    for point, box, i in place_labels(masks, owner, labels, font):
         draw.rectangle(box, fill=(0, 0, 0), outline=colors[i], width=2)
         if label_boxes is not None:
             label_boxes.append([*(int(v) for v in box), i])
@@ -135,15 +164,15 @@ def draw_all_objects(image, objects, selected_ids=None, opacity=0.5, points=None
     """
     selected = [selected_ids is None or obj.object_id in selected_ids for obj in objects]
     w = image.size[0]
-    palette = five_coloring([obj.binary_mask for obj in objects], gap=max(3, w // 300))
+    palette = object_palette(w, objects)
     out_img = draw_masks(
         image,
         [obj.binary_mask for obj in objects],
-        [FIVE_COLORS[k] if sel else (128, 128, 128) for k, sel in zip(palette, selected)],
+        [color if sel else (128, 128, 128) for color, sel in zip(palette, selected)],
         [opacity if sel else 0.15 for sel in selected],
-        [str(obj.number) for obj in objects],
+        [obj.display_id.removeprefix("#") for obj in objects],
         [(255, 255, 255) if sel else (150, 150, 150) for sel in selected],
-        load_font(max(11, w // 140)), # Small numbers: they cover less of the masks
+        load_font(label_font_size(w)),
         on_top={i for i, sel in enumerate(selected) if sel},
         label_boxes=label_boxes,
         owner=owner
@@ -151,7 +180,7 @@ def draw_all_objects(image, objects, selected_ids=None, opacity=0.5, points=None
 
     draw = ImageDraw.Draw(out_img)
     r = max(5, w // 300)
-    font = load_font(max(11, w // 140))
+    font = load_font(label_font_size(w))
     for (x, y), label, number in points or []:
         color = "#00FF00" if label == 1 else "#FF0000"
         draw.ellipse((x-r, y-r, x+r, y+r), fill=color, outline="white")

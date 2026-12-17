@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, PrivateAttr
 from typing import List, Optional, Dict, Any, Tuple
 import numpy as np
 import uuid
@@ -35,7 +35,16 @@ class ObjectState(BaseModel):
     
     object_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     score: float
-    number: int = 0 # Serial number shown in the editor (per image)
+    number: int = 0 # Serial ordering key, not a Nano Banana identity
+    parent_id: Optional[int] = Field(default=None,ge=1,le=65535)
+    part_index: Optional[int] = Field(default=None,ge=0,le=255)
+    review_flags: List[str] = Field(default_factory=list)
+
+    @property
+    def display_id(self) -> str:
+        if self.parent_id is None: return f"#{self.number}"
+        if not self.part_index: return str(self.parent_id)
+        return f"{self.parent_id}-{self.part_index}"
 
     # To make mutable in the future
     class_name: str
@@ -51,12 +60,15 @@ class ObjectState(BaseModel):
     input_points: List[List[int]] = []
     input_labels: List[int] = []
 
+    recut: bool = False # Outline by Nano Banana 3: Refine Masks must not replace it with SAM3's
+
 class ClickRecord(BaseModel):
     """One refinement click in the editor."""
     obj_id: str                # Mask the click refined
     point: List[int]           # [x, y]
     label: int                 # 1=Include, 0=Exclude
     selected: List[str] = []   # Masks selected when the click was made
+    brush_radius: int = 0      # 0 = SAM click, >0 = exact local brush
     auto: bool = False         # Added by Refine Masks (center point), not by a click
 
 class GlobalStore(BaseModel):
@@ -64,8 +76,10 @@ class GlobalStore(BaseModel):
     objects: Dict[str, ObjectState] = {}
     deleted: Dict[str, ObjectState] = {} # Removed in the editor, can be restored
     clicks: List[ClickRecord] = [] # Refinement clicks in order; the source of each mask's points
+    import_review: Dict[str, Any] = Field(default_factory=dict)
     refined: bool = False # Refine Masks was applied and no mask changed shape since
     merges: List[Dict[str, Any]] = [] # Merges on this image, newest last, for undo (not saved)
+    _steps: List[Any] = PrivateAttr(default_factory=list) # history.Step, newest last (not saved)
 
 class ProjectState(BaseModel):
     playlist: List[str] = []

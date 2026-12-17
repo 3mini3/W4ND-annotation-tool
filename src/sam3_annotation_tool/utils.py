@@ -1,5 +1,4 @@
 import numpy as np
-import torch
 import matplotlib
 from PIL import Image, ImageDraw
 
@@ -122,8 +121,8 @@ def apply_mask_overlay(base_image, mask_data, opacity=0.5):
     if mask_data is None or len(mask_data) == 0:
         return base_image.convert("RGB")
         
-    if isinstance(mask_data, torch.Tensor):
-        mask_data = mask_data.cpu().numpy()
+    if hasattr(mask_data, "detach"):
+        mask_data = mask_data.detach().cpu().numpy()
     mask_data = mask_data.astype(np.uint8)
     
     # Handle dimensions

@@ -8,7 +8,8 @@
 - Clicking a class in the summary selects all of its masks (to merge it into another label).
 - A mask split into pieces becomes one instance again: Shift+click the pieces into the selected
   one, or select them and press M. The lowest number keeps its label; the rest go to Deleted.
-  The merge history lists them; Ctrl+Z undoes the newest one.
+  The merge history lists them and can undo the newest one.
+- Ctrl+Z undoes the last operation, whatever it was (see history.py).
 - Delete (key or button) moves the selected masks to Deleted; the list is on the editor page.
 
 Every update returns the values listed in `view`.
@@ -45,7 +46,7 @@ def draw(objects, selected, labels, label_boxes, owner):
         [o.binary_mask for o in objects],
         [label_color(o.class_name, labels) for o in objects],
         [0.7 if o.object_id in selected else 0.4 for o in objects],
-        [f"{o.number} {o.class_name}" for o in objects],
+        [f"{o.display_id.removeprefix(chr(35))} {o.class_name}" for o in objects],
         [(255, 235, 59) if o.object_id in selected else (255, 255, 255) for o in objects],
         load_font(max(14, w // 100)),
         label_boxes=label_boxes,
@@ -103,7 +104,7 @@ def merge_history_html(objects) -> str:
             f'<span class="ch-step">{step}</span>'
             f'<span class="ch-mask">#{kept} ← {", ".join(f"#{n}" for n in others)} '
             f'{esc(names.get(r["target"], ""))}</span>'
-            + ('<span class="ch-actions"><button data-action="undo" title="Undo this merge (Ctrl+Z)">↶</button></span>'
+            + ('<span class="ch-actions"><button data-action="undo" title="Undo this merge">↶</button></span>'
                if last else '') +
             '</div>')
     return f'<div class="click-history">{"".join(rows)}</div>'
@@ -188,8 +189,8 @@ def set_label(name, selected_ids):
     selected = [s for s in (selected_ids or []) if s in ids]
     if not selected: raise gr.Error("Select the masks to relabel.")
     _last_label = name
-    if controller.relabel(selected, name):
-        controller.auto_save()
+    with controller.step(f"Label {len(selected)} mask(s): {name}", selected, save=True):
+        controller.relabel(selected, name)
     if len(selected) == 1:
         # Stay on the last mask rather than wrapping around
         target = ids[min(ids.index(selected[0]) + 1, len(ids) - 1)]
@@ -213,17 +214,17 @@ def on_paint(data, selected_ids):
     index = int(data.split(",")[0]) - 1
     objects = controller.sorted_objects()
     if not 0 <= index < len(objects): return no_change()
-    if controller.relabel([objects[index].object_id], _last_label):
-        controller.auto_save()
+    with controller.step(f"Label 1 mask(s): {_last_label}", selected_ids or [], save=True):
+        controller.relabel([objects[index].object_id], _last_label)
     return view(selected_ids)
 
 
 def merge(obj_ids):
     """Merge masks into one instance (see controller.merge_objects) and select it."""
     numbers = [o.number for o in controller.sorted_objects() if o.object_id in set(obj_ids)]
-    target = controller.merge_objects(obj_ids)
+    with controller.step(f"Merge {len(numbers)} masks", obj_ids, save=True):
+        target = controller.merge_objects(obj_ids)
     if target is None: raise gr.Error("Select two or more masks to merge.")
-    controller.auto_save()
     kept = min(numbers)
     gr.Info(f"Merged {', '.join(f'#{n}' for n in sorted(numbers) if n != kept)} into #{kept}.")
     return view([target])
@@ -248,16 +249,27 @@ def on_merge_click(data, selected_ids):
     return merge([*selected, obj_id])
 
 
+def on_undo(selected_ids):
+    """Ctrl+Z or the Undo button: the newest operation that changed masks, on this page or in the
+    editor. Selections made in the editor are skipped, they can't be seen here."""
+    step = controller.undo(changes_only=True)
+    if step is None:
+        gr.Info("Nothing to undo.")
+        return view(selected_ids)
+    gr.Info(f"Undid: {step.label}")
+    return view(step.selected if step.selected is not None else list(controller.store.objects))
+
+
 def on_undo_merge(selected_ids):
-    """Ctrl+Z or the history's undo button: take the newest merge back."""
+    """The merge history's undo button: take the newest merge back, keeping what was done since."""
     try:
-        record = controller.undo_merge()
+        with controller.step("Undo merge", selected_ids or [], save=True):
+            record = controller.undo_merge()
     except ValueError as e:
         raise gr.Error(str(e))
     if record is None:
         gr.Info("No merge to undo.")
         return view(selected_ids)
-    controller.auto_save()
     kept, *others = record["numbers"]
     gr.Info(f"Undid the merge of {', '.join(f'#{n}' for n in others)} into #{kept}.")
     return view([record["target"], *record["others"]])
@@ -269,8 +281,8 @@ def on_delete(selected_ids, confirmed="yes"):
     ids = {o.object_id for o in controller.sorted_objects()}
     selected = [s for s in (selected_ids or []) if s in ids]
     if not selected: raise gr.Error("Select the masks to delete.")
-    controller.delete_objects(selected)
-    controller.auto_save()
+    with controller.step(f"Delete {len(selected)} mask(s)", selected, save=True):
+        controller.delete_objects(selected)
     gr.Info(f"Deleted {len(selected)} mask(s). They are in the Deleted list on the Editor page, "
             f"where they can be restored.")
     return view([])
@@ -288,8 +300,8 @@ def on_select_class(data):
 def on_refine_masks(selected_ids, progress=gr.Progress()):
     """Refine Masks (see controller.refine_masks); best once the labels are sorted out."""
     if not controller.store.objects: raise gr.Error("No masks on this image.")
-    stats = controller.refine_masks(progress)
-    controller.auto_save()
+    with controller.step("Refine Masks", selected_ids or [], save=True):
+        stats = controller.refine_masks(progress)
     gr.Info(f"Refined {stats['masks']} mask(s): {stats['sam']} with a center point, "
             f"{stats['filled_px']:,} px of holes filled.")
     return view(selected_ids)
