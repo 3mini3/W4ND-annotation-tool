@@ -158,6 +158,24 @@ The `cuda` extra installs PyTorch built for CUDA 12.8. You need a compatible NVI
 
 Classes from the whole project are written to `data.yaml`, including those with no objects, so the dataset matches a CVAT project with the same labels. COCO export is not supported yet.
 
+### Large SAM3 jobs
+
+- **Low memory**, off by default, releases the unused SAM3 model during a
+  compatible inference or refinement operation. Reloading can make a run
+  slower. Standard startup still loads models; this is not a startup option.
+- **Tiled inference**, off by default, processes a text prompt or preset on
+  overlapping 1024 px tiles, including within a selected crop. It keeps
+  separate instances and deduplicates overlapping masks of the same class.
+  Objects cut across several tiles can still split. For points or boxes, turn
+  tiling off; it does not apply to Refine Masks. On very dense results, select
+  a smaller crop to limit memory used by the editor's full-size masks.
+- Set the switches on **Input** or next to **Generate More** in **Editor** or
+  **Labels**. The switches mirror one another and can be combined.
+
+To edit saved Nano Banana instance and part masks without an API call, use
+**Setup → Nanobanana Import**, then save the project and its assets together.
+See the [editable parts workflow](docs/native-parts-editor.md).
+
 ## Shortcuts
 
 | Key or action | Where | Effect |

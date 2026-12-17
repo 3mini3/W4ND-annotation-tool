@@ -280,7 +280,7 @@ def render(selected_ids, focus=None, small_area=None):
     else:
         image = photo_file(controller.current_image)
         label_boxes = [[*map(int, box), i] for _, box, i in place_labels(
-            [o.binary_mask for o in objects], owner, [str(o.number) for o in objects],
+            [o.binary_mask for o in objects], owner, [o.display_id.removeprefix("#") for o in objects],
             load_font(label_font_size(controller.current_image.size[0])))]
         drawing = drawing_attrs(controller.current_image, objects, selected, points)
     return (
@@ -347,6 +347,10 @@ def after_inference():
 def on_open(selected_ids):
     """The editor tab was opened, by the user or by inference (the two can't be told apart)."""
     global _select_all_on_open
+    # Native brushes accept only one mask. Preserve an empty selection when returning
+    # to an imported project instead of racing import's update and selecting everything.
+    if controller.store.import_review and not _select_all_on_open:
+        return view(selected_ids or [])
     if _select_all_on_open or not selected_ids:
         _select_all_on_open = False
         return view(None)
@@ -447,7 +451,7 @@ def on_number_click(data, selected_ids):
         selected = list(selected_ids or [])
         selected = [s for s in selected if s != obj_id] if obj_id in selected else selected + [obj_id]
         return view(selected)
-    return view([obj_id])
+    return view([obj_id], focus=obj_id if mode == "focus" else None)
 
 
 def on_click(evt: gr.SelectData, selected_ids, mode):

@@ -1,4 +1,5 @@
 import argparse
+from pathlib import Path
 import base64
 import io
 import json
@@ -51,6 +52,7 @@ if not ARGS.offline_editor:
 if ARGS.open_project:
     ok,msg=controller.load_project(os.path.abspath(ARGS.open_project))
     if not ok: raise RuntimeError(msg)
+SAM3_MODE_CONTROLS = not ARGS.offline_editor and ARGS.model == molmo.SAM3
 TEXT_MODEL_LABEL = "SAM3" if ARGS.model == molmo.SAM3 else ARGS.model
 
 app_theme = CustomBlueTheme()
@@ -69,9 +71,19 @@ def run_inference_step1(clean_image, text_prompt, boxes, labels, class_name_over
     if not preset_name and not text_prompt and not boxes and not points: 
         raise gr.Error("Please enter a text prompt, add boxes or points, or select a preset.")
         
-    # Only set image if not in playlist mode (to avoid resetting project state)
+    # Re-running the same legacy single image must not discard edited masks.
+    # Preserve the previous project if a different legacy image fails inference.
+    previous = None
     if not controller.project.playlist:
-        controller.set_image(clean_image)
+        current = controller.current_image
+        same = current is clean_image or (
+            current is not None and current.size == clean_image.size
+            and current.mode == clean_image.mode and current.tobytes() == clean_image.tobytes()
+        )
+        if not same:
+            previous = (controller.current_image, controller.current_image_path,
+                        controller.store, controller.project)
+            controller.set_image(clean_image)
     
     try:
         if points:
@@ -111,8 +123,12 @@ def run_inference_step1(clean_image, text_prompt, boxes, labels, class_name_over
         else:
             gr.Warning("No masks found.")
     except gr.Error:
+        if previous is not None:
+            controller.current_image, controller.current_image_path, controller.store, controller.project = previous
         raise
     except Exception as e:
+        if previous is not None:
+            controller.current_image, controller.current_image_path, controller.store, controller.project = previous
         print(f"❌ Error during search: {e}")
         raise gr.Error(f"Inference failed: {str(e)}")
         
@@ -121,6 +137,26 @@ def run_inference_step1(clean_image, text_prompt, boxes, labels, class_name_over
         gr.update(choices=controller.project.prompt_history),
         gr.update(choices=controller.project.class_name_history)
     )
+
+def run_with_modes(callback, args, low_memory=False, tiled=False):
+    """Bind per-session options in this Gradio event's actual inference thread."""
+    if ARGS.offline_editor or not (low_memory or tiled):
+        return callback(*args)
+    from src.sam3_annotation_tool.inference import inference_mode
+    try:
+        with inference_mode(low_memory=low_memory, tiled=tiled):
+            return callback(*args)
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from exc
+
+
+def refine_editor_with_modes(mask_list, low_memory):
+    return run_with_modes(editor.on_refine_masks, (mask_list,), low_memory)
+
+
+def refine_labels_with_modes(mask_list, low_memory):
+    return run_with_modes(labeler.on_refine_masks, (mask_list,), low_memory)
+
 
 def toggle_click_mode(current_mode):
     """Toggle between Include and Exclude."""
@@ -207,24 +243,9 @@ thead th:first-child input[type="checkbox"] { display: none !important; }
     font-size: 14px; display: none;
 }
 
-/* Editor header: title, refresh icon and counter on the left, image actions on the right */
-#editor-header { align-items: center !important; gap: 8px !important; flex-wrap: nowrap !important; }
-#editor-header > * { flex: 0 0 auto !important; width: auto !important; min-width: 0 !important; }
-#editor-header #editor-img-counter { margin-left: 8px; }
-#editor-header #editor-header-actions { margin-left: auto !important; gap: 6px !important; flex-wrap: nowrap !important; }
-#editor-header-actions button { padding: 4px 10px !important; font-size: 0.8em !important; white-space: nowrap !important; }
-#refresh-editor-btn { padding: 2px 8px !important; }
-
 /* Hidden carriers for right clicks and click history actions */
 #editor-right-click, #editor-history-action, #editor-number-click, #editor-confirmed,
 #labels-select, #labels-set, #labels-paint, #labels-class, #labels-merge { display: none !important; }
-/* Labels page */
-#labels-header { align-items: center !important; gap: 8px !important; flex-wrap: nowrap !important; }
-#labels-header > * { flex: 0 0 auto !important; width: auto !important; min-width: 0 !important; }
-#labels-header h3 { margin: 0; white-space: nowrap; }
-#labels-header button { white-space: nowrap !important; }
-#labels-header #labels-header-actions { margin-left: auto !important; gap: 6px !important; flex-wrap: nowrap !important; }
-#labels-header-actions button { padding: 4px 10px !important; font-size: 0.8em !important; flex: 0 0 auto !important; width: auto !important; }
 .lp-hint { font-size: 11px; opacity: 0.7; margin-top: 4px; }
 .lp-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
 .label-classes { width: 100%; font-size: 12px; border-collapse: collapse; }
@@ -242,37 +263,15 @@ thead th:first-child input[type="checkbox"] { display: none !important; }
 .lp-chip kbd { font-size: 10px; padding: 0 4px; border-radius: 3px; background: rgba(0,0,0,0.35); font-family: inherit; }
 #label-name-row { align-items: center; }
 
-/* Compact editor side panel */
-#editor-side { gap: 8px !important; }
-#editor-side button { padding-top: 3px !important; padding-bottom: 3px !important; }
 .panel-title { font-weight: 600; font-size: 0.85em; margin: 0 0 4px 0; }
 .panel-title p { margin: 0 !important; }
-#mask-panel { padding: 6px !important; gap: 4px !important; }
 /* Score / duplicate sliders: one compact line each (no scrollbar on the right) */
 .mask-tool-row .block { padding: 2px 8px 6px !important; overflow: hidden !important; }
 .mask-tool-row button { border-radius: 8px !important; }
-/* Titles in the side panels never need a scrollbar of their own */
-#editor-side .panel-title { overflow: hidden !important; }
-/* Include / Exclude: a bit larger, only the radio circles are green and red */
-#click-mode label { font-size: 1em !important; padding: 6px 10px !important; border-radius: 8px !important;
-                    white-space: nowrap !important; flex: 1 1 0 !important; }
-#click-mode label span { font-size: 1em !important; font-weight: 600 !important; white-space: nowrap !important; }
-#click-mode, #click-mode .wrap { overflow: hidden !important; }
-#click-mode label input { width: 18px !important; height: 18px !important; }
-#click-mode label:nth-child(1) input { border: 2px solid #22c55e !important; background-color: rgba(34, 197, 94, 0.25) !important; }
-#click-mode label:nth-child(2) input { border: 2px solid #ef4444 !important; background-color: rgba(239, 68, 68, 0.25) !important; }
-#click-mode label:nth-child(1) input:checked { background-color: #22c55e !important; }
-#click-mode label:nth-child(2) input:checked { background-color: #ef4444 !important; }
-#delete-selected-btn { color: #f87171 !important; font-weight: 600 !important; }
 .mask-tool-row .head { margin-bottom: 0 !important; }
 .mask-tool-row .reset-button, .mask-tool-row .min_value, .mask-tool-row .max_value { display: none !important; }
 .mask-tool-row label span { font-size: 12px !important; padding: 0 !important; }
 .mask-tool-row input[type=number] { width: 56px !important; padding: 0 4px !important; }
-#mask-list { max-height: 260px !important; overflow-y: auto !important; }
-#label-btns button { font-size: 0.8em !important; }
-#click-mode .wrap { flex-wrap: nowrap !important; gap: 4px !important; }
-#mask-list label { padding: 2px 6px !important; font-size: 0.85em !important; }
-
 /* Click history */
 .click-history { height: 66px; overflow-y: auto; font-size: 12px; } /* 3 rows */
 .click-history.empty { opacity: 0.6; padding: 4px; }
@@ -307,25 +306,6 @@ thead th:first-child input[type="checkbox"] { display: none !important; }
 .ms-scroll { max-height: 116px; overflow-y: auto; overflow-x: hidden; padding-right: 12px; }
 .mask-stats tr { height: 19px; }
 .mask-stats th { position: sticky; top: 0; background: var(--block-background-fill); }
-
-/* Editor / Labels fit the window: the image and the side panel get the height left over */
-#refine_image img, #label_image img { max-height: calc(100vh - 330px) !important; }
-#editor-side, #labels-side { max-height: calc(100vh - 150px); overflow-y: auto; overflow-x: hidden; flex-wrap: nowrap !important; }
-/* The side panel scrolls when it's too long; its parts must not shrink over each other */
-#editor-side > *, #editor-side #mask-panel > *, #editor-side #mask-panel .styler > * { flex-shrink: 0 !important; }
-#mask-list { max-height: max(90px, calc(100vh - 900px)) !important; }
-#labels-mask-list { max-height: max(100px, calc(100vh - 700px)) !important; overflow-y: auto !important; }
-#class-select { max-height: 84px; overflow-y: auto; }
-#class-select label { padding: 2px 6px !important; font-size: 0.85em !important; }
-#click-mode-row { align-items: stretch !important; flex-wrap: nowrap !important; }
-#click-mode-row > * { min-width: 0 !important; }
-#click-mode { flex: 1 1 auto !important; }
-#editor-undo-btn { flex: 0 0 auto !important; width: auto !important; min-width: 0 !important; padding: 0 12px !important;
-                   margin-left: auto; align-self: stretch; white-space: nowrap; }
-#merge-history-panel .row { align-items: center; }
-#labels-undo-merge-btn { padding: 2px 10px !important; font-size: 0.8em !important; }
-#labels-mask-list label { padding: 2px 6px !important; font-size: 0.85em !important; }
-#labels-classes { max-height: 170px; overflow-y: auto; }
 
 /* Hide Footer */
 footer { display: none !important; }
@@ -404,6 +384,14 @@ function setupInteractions() {
                 scale = m.a; pointX = m.e; pointY = m.f;
             };
 
+            container._fitImage = () => {
+                const img = container.querySelector('img');
+                if (!img) return;
+                lastImg = img;
+                scale = 1; pointX = pointY = 0;
+                img.style.transform = 'none';
+                container._unhighlight?.();
+            };
             // Zoom so that the box (image pixels) sits in the middle at a comfortable size
             container._zoomTo = (box) => {
                 const img = container.querySelector('img');
@@ -432,24 +420,36 @@ function setupInteractions() {
                 img.style.transformOrigin = "0 0";
                 img.style.transition = "transform 0.1s ease-out";
 
-                const rect = container.getBoundingClientRect();
-                const xs = (e.clientX - rect.left - pointX) / scale;
-                const ys = (e.clientY - rect.top - pointY) / scale;
+                const drawnNow = drawn(img);
+                const ir = img.getBoundingClientRect();
+                const xs = (e.clientX - ir.left) / drawnNow.a;
+                const ys = (e.clientY - ir.top) / drawnNow.d;
                 
                 const delta = -e.deltaY;
                 (delta > 0) ? (scale *= 1.2) : (scale /= 1.2);
-                if (scale < 1) scale = 1;
+                if (scale <= 1) return container._fitImage();
+                scale = Math.min(20, scale);
 
-                pointX = e.clientX - rect.left - xs * scale;
-                pointY = e.clientY - rect.top - ys * scale;
+                pointX = e.clientX - ir.left + drawnNow.e - xs * scale;
+                pointY = e.clientY - ir.top + drawnNow.f - ys * scale;
 
                 img.style.transform = `translate(${pointX}px, ${pointY}px) scale(${scale})`;
             });
             
-            // Panning
+            // A drag is never a brush stroke. Capture before image and badge clicks.
+            let dragged = false, originX = 0, originY = 0;
+            container.addEventListener('click', e => {
+                if (!dragged || e.detail === 0) return;
+                dragged = false;
+                e.preventDefault();
+                e.stopImmediatePropagation();
+            }, true);
             container.addEventListener('mousedown', (e) => {
                 const img = container.querySelector('img');
+                dragged = false;
+                originX = e.clientX; originY = e.clientY;
                 if (img) follow(img);
+                if (scale <= 1 || e.button !== 0 || e.target.closest('.icon-button-wrapper')) return;
                 isDragging = true;
                 startX = e.clientX - pointX;
                 startY = e.clientY - pointY;
@@ -457,6 +457,8 @@ function setupInteractions() {
             
             window.addEventListener('mousemove', (e) => {
                 if (!isDragging) return;
+                if (!dragged && Math.hypot(e.clientX - originX, e.clientY - originY) < 4) return;
+                dragged = true;
                 e.preventDefault();
                 const img = container.querySelector('img');
                 if (!img) return;
@@ -500,6 +502,14 @@ function setupInteractions() {
             c.appendChild(layer);
             c._hover = { overlay, label, layer, current: '', map: null, masks: null };
 
+            // A dense parts image needs one ID per whole object, plus selected children.
+            // Use the same visibility rule for painting and hit testing.
+            const showBadge = idx => {
+                if (c._hover.hideIDs) return false;
+                const h = c._hover;
+                if (!h.masks) return true;
+                return !/^\\d+-\\d+ /.test(h.labels[idx - 1] || '') || h.masks[idx - 1]?.[3];
+            };
             // Draw the masks, their numbers and the click points. Selected masks are colored, others gray.
             c._paint = () => {
                 const h = c._hover;
@@ -526,6 +536,7 @@ function setupInteractions() {
                 ctx.textAlign = 'center';
                 ctx.textBaseline = 'middle';
                 for (const [x0, y0, x1, y1, idx] of h.badges) {
+                    if (!showBadge(idx)) continue;
                     const m = h.masks[idx - 1];
                     if (!m) continue;
                     ctx.fillStyle = 'black';
@@ -534,7 +545,7 @@ function setupInteractions() {
                     ctx.strokeStyle = m[3] ? `rgb(${m[0]},${m[1]},${m[2]})` : 'rgb(128,128,128)';
                     ctx.strokeRect(x0 + 1, y0 + 1, x1 - x0 - 2, y1 - y0 - 2);
                     ctx.fillStyle = m[3] ? 'white' : 'rgb(150,150,150)';
-                    ctx.fillText(h.labels[idx - 1].match(/^#([0-9]+)/)[1], (x0 + x1) / 2, (y0 + y1) / 2 + h.font * 0.06);
+                    ctx.fillText((h.labels[idx - 1] || '').split(' ')[0].replace(/^#/, ''), (x0 + x1) / 2, (y0 + y1) / 2 + h.font * 0.06);
                 }
                 const r = Math.max(5, Math.floor(h.width / 300));
                 ctx.textAlign = 'left';
@@ -650,7 +661,7 @@ function setupInteractions() {
                 const x = (e.clientX - r.left) / r.width * img.naturalWidth;
                 const y = (e.clientY - r.top) / r.height * img.naturalHeight;
                 // Later numbers are drawn on top
-                return [...c._hover.badges].reverse().find(b => x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]);
+                return [...c._hover.badges].reverse().find(b => showBadge(b[4]) && x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]);
             };
 
             c.addEventListener('mousemove', (e) => {
@@ -948,8 +959,12 @@ function setupInteractions() {
 }
 """
 
-with gr.Blocks(title=APP_NAME) as demo:
-    gr.HTML(f"<style>{custom_css}</style>")
+# Load the workspace additions alongside the original Gradio theme and interaction code.
+_ui_assets = Path(__file__).resolve().parent / "assets"
+custom_css += (_ui_assets / "workspace.css").read_text(encoding="utf-8")
+workspace_js = (_ui_assets / "workspace.js").read_text(encoding="utf-8")
+
+with gr.Blocks(title=APP_NAME, fill_width=True) as demo:
 
     
     # State Variables
@@ -970,76 +985,66 @@ with gr.Blocks(title=APP_NAME) as demo:
         
         with gr.Tabs(elem_classes=["main-tabs"], selected=3 if ARGS.open_project else 0) as tabs:
             # --- SCREEN 0: SETUP ---
-            with gr.TabItem("Setup", id=0) as setup_screen:
-                with gr.Tabs():
-                    with gr.TabItem("New Project"):
-                        # Resume the project saved or loaded last, in one click
-                        load_last_btn = gr.Button("⏮ Load Last Project", variant="secondary", interactive=False,
-                                                  elem_id="load-last-project-btn")
-                        gr.Markdown("### Select Data Source")
-
-                        with gr.Row():
-                            with gr.Column():
-                                gr.Markdown("#### Batch (Folder)")
-                                upload_files = gr.File(label="Upload Folder", file_count="directory", file_types=["image"], height=200)
-                            
-                            with gr.Column():
-                                gr.Markdown("#### Single Image")
+            with gr.TabItem("Setup", id=0, elem_id="setup-screen") as setup_screen:
+                with gr.Tabs(elem_id="setup-tabs") as setup_tabs:
+                    with gr.TabItem("New Project", id="new"):
+                        load_last_btn = gr.Button("Load Last Project", variant="secondary", interactive=False,
+                                                  elem_id="load-last-project-btn", size="sm")
+                        with gr.Row(elem_id="source-files"):
+                            with gr.Column(min_width=245):
+                                upload_files = gr.File(label="Image folder", file_count="directory",
+                                                       file_types=["image"], height=200)
+                            with gr.Column(min_width=245):
                                 single_image_input = gr.Image(
-                                    label="Upload or Capture Image", 
-                                    sources=["upload", "webcam", "clipboard"], 
-                                    type="filepath",
-                                    height=400
-                                )
-                        # Under both columns (folder and single image), not under the single image only
+                                    label="Single image", sources=["upload", "webcam", "clipboard"],
+                                    type="filepath", height=200)
+                        with gr.Row(equal_height=True, elem_id="new-project-action"):
+                            new_project_name = gr.Textbox(label="Project name", placeholder="Optional", min_width=170)
+                            start_btn = gr.Button("Start Annotation", variant="primary", interactive=False, min_width=150)
                         if EXAMPLE_IMAGES:
-                            gr.Examples(
-                                examples=EXAMPLE_IMAGES,
-                                inputs=single_image_input
-                            )
+                            with gr.Accordion("Example images", open=False):
+                                gr.Examples(examples=EXAMPLE_IMAGES, inputs=single_image_input)
 
-                        gr.Markdown("### Project Details")
-                        new_project_name = gr.Textbox(label="Project Name", placeholder="Enter a name for your new project")
-                        start_btn = gr.Button("Start Annotation", variant="primary", interactive=False)
-                    
-                    with gr.TabItem("Save / Load"):
-                        gr.Markdown("### Project State")
-                        with gr.Row():
-                            with gr.Column(scale=1):
-                                project_name_input = gr.Textbox(label="Project Name", placeholder="my_project", value="my_project")
-                                save_project_btn = gr.Button("Save Project State")
-                            
-                            with gr.Column(scale=1):
-                                # Changed from File Upload to Dropdown for Local Projects
-                                project_dropdown = gr.Dropdown(label="Load Existing Project", choices=[], interactive=True)
-                                refresh_projects_btn = gr.Button("🔄 Refresh List", size="sm")
-                                load_project_btn = gr.Button("Load Project State")
-                                
-                                with gr.Row():
-                                    delete_project_btn = gr.Button("Delete Project", variant="stop", size="sm")
-                                    confirm_delete_btn = gr.Button("⚠️ Confirm Delete", variant="stop", size="sm", visible=False)
-                                    cancel_delete_btn = gr.Button("Cancel", size="sm", visible=False)
-                                
-                                with gr.Row():
-                                    delete_all_btn = gr.Button("Delete ALL Projects", variant="stop", size="sm")
-                                    confirm_delete_all_btn = gr.Button("⚠️ Confirm Delete ALL", variant="stop", size="sm", visible=False)
-                                    cancel_delete_all_btn = gr.Button("Cancel", size="sm", visible=False)
-                                
-                            project_status = gr.Textbox(label="Status", interactive=False, lines=10, scale=1)
+                    with gr.TabItem("Nanobanana Import", id="native", elem_id="native-import"):
+                        gr.Markdown("### Import editable masks\n"
+                                    "Use the original photo and its Nano Banana parts-level ZIP. "
+                                    "The files stay local. No model or API call.")
+                        with gr.Row(elem_id="import-files"):
+                            native_photo = gr.File(type="filepath", file_types=["image"], label="1 · Original photo",
+                                                   height=180, min_width=220, elem_id="native-photo")
+                            native_zip = gr.File(type="filepath", file_types=[".zip"], label="2 · Parts-level ZIP",
+                                                 height=180, min_width=220, elem_id="native-zip")
+                        native_confirm = gr.Checkbox(label="Start a new project. I’ve saved any changes I want to keep.",
+                                                     value=False, elem_id="native-confirm")
+                        native_import = gr.Button("Import and open Editor", variant="primary", elem_id="native-open")
+                        with gr.Accordion("Last import details", open=False):
+                            native_report = gr.JSON(label="Masks and review flags")
 
-            with gr.TabItem("Import editable parts", id=8):
-                gr.Markdown("### Open Nano Banana masks in the normal Editor\n"
-                            "Select the original photo and the parts-level result ZIP. "
-                            "A new, unsaved W4ND project will replace the current view after validation. "
-                            "Save your current work first. No model or API call is made.")
-                native_photo = gr.File(type="filepath",file_types=["image"],label="Original image file")
-                native_zip = gr.File(type="filepath",file_types=[".zip"],label="Parts-level masks ZIP")
-                native_confirm = gr.Checkbox(label="Open these parts as a different, new project",value=False)
-                native_import = gr.Button("Import and open Editor",variant="primary")
-                native_report = gr.JSON(label="Imported masks / pending candidates")
+                    with gr.TabItem("Save / Load", id="projects", elem_id="project-files") as project_files_tab:
+                        with gr.Row(elem_id="save-load"):
+                            with gr.Column(min_width=240):
+                                project_name_input = gr.Textbox(label="Project name", placeholder="e.g. tray_01",
+                                                                elem_id="project-name")
+                                save_project_btn = gr.Button("Save Project", variant="primary")
+                                gr.Markdown("Keep the JSON and its matching **_assets** folder together.")
+                            with gr.Column(min_width=240):
+                                project_dropdown = gr.Dropdown(label="Saved projects", choices=[], interactive=True)
+                                with gr.Row():
+                                    load_project_btn = gr.Button("Open Project", variant="secondary", min_width=110)
+                                    refresh_projects_btn = gr.Button("Refresh", size="sm", min_width=70, scale=0)
+                                with gr.Accordion("Delete projects", open=False):
+                                    with gr.Row():
+                                        delete_project_btn = gr.Button("Delete Project", variant="stop", size="sm")
+                                        confirm_delete_btn = gr.Button("Confirm Delete", variant="stop", size="sm", visible=False)
+                                        cancel_delete_btn = gr.Button("Cancel", size="sm", visible=False)
+                                    with gr.Row():
+                                        delete_all_btn = gr.Button("Delete ALL Projects", variant="stop", size="sm")
+                                        confirm_delete_all_btn = gr.Button("Confirm Delete ALL", variant="stop", size="sm", visible=False)
+                                        cancel_delete_all_btn = gr.Button("Cancel", size="sm", visible=False)
+                        project_status = gr.Textbox(label="Status", interactive=False, lines=2, max_lines=5)
 
             # --- SCREEN 1: INPUT ---
-            with gr.TabItem("Input", id=1) as input_screen:
+            with gr.TabItem("Input", id=1, elem_id="input-screen") as input_screen:
                 gr.Markdown("### Generate initial objects")
                 
                 # Navigation (Full Width)
@@ -1059,6 +1064,8 @@ with gr.Blocks(title=APP_NAME) as demo:
                     once_cb = gr.Checkbox(label="Only this time", value=False, scale=0, min_width=120,
                                           elem_id="prompt-once")
                     run_btn = gr.Button("Run Inference", variant="primary", scale=1)
+                    input_low_memory = gr.Checkbox(label="Low memory", value=False, visible=SAM3_MODE_CONTROLS, scale=0, min_width=105)
+                    input_tiled = gr.Checkbox(label="Tiled inference", value=False, visible=SAM3_MODE_CONTROLS, scale=0, min_width=105)
 
                 # Presets (Full Width)
                 preset_dropdown = gr.Dropdown(
@@ -1133,23 +1140,24 @@ with gr.Blocks(title=APP_NAME) as demo:
                         delete_box_btn = gr.Button("Delete Checked Boxes", variant="stop", size="sm")
 
             # --- SCREEN 3: EDITOR ---
-            with gr.TabItem("Editor", id=3) as editor_screen:
-                native_editor_review = gr.Markdown()
+            with gr.TabItem("Editor", id=3, elem_id="editor-screen") as editor_screen:
                 with gr.Row(elem_id="editor-header"):
-                    gr.Markdown("### Pick and refine masks")
-                    refresh_editor_btn = gr.Button("🔄", elem_id="refresh-editor-btn", size="sm", scale=0, min_width=0)
                     editor_img_counter = gr.Markdown("Image 0/0", elem_id="editor-img-counter")
                     with gr.Row(elem_id="editor-header-actions"):
-                        generate_more_btn = gr.Button("Generate More", size="sm", variant="secondary", scale=0, min_width=0)
-                        refine_masks_btn = gr.Button("✨ Refine Masks", size="sm", variant="secondary", min_width=0,
-                                                     elem_id="refine-masks-btn",interactive=not ARGS.offline_editor)
-                        finish_save_btn = gr.Button("Finish (Save)", size="sm", variant="secondary", scale=0, min_width=0)
-                        finish_img_btn = gr.Button("Finish & Next ▶", size="sm", variant="primary", scale=0, min_width=0)
+                        refresh_editor_btn = gr.Button("Refresh", elem_id="refresh-editor-btn", size="sm", scale=0, min_width=0)
+                        generate_more_btn = gr.Button("Generate More", size="sm", min_width=0, visible=not ARGS.offline_editor)
+                        editor_low_memory = gr.Checkbox(label="Low memory", value=False, visible=SAM3_MODE_CONTROLS, scale=0, min_width=105)
+                        editor_tiled = gr.Checkbox(label="Tiled inference", value=False, visible=SAM3_MODE_CONTROLS, scale=0, min_width=105)
+                        refine_masks_btn = gr.Button("Refine Masks", size="sm", min_width=0,
+                                                     elem_id="refine-masks-btn", visible=not ARGS.offline_editor)
+                        editor_save_as = gr.Button("Save as…", size="sm", min_width=0, elem_id="save-as-btn")
+                        finish_save_btn = gr.Button("Save", size="sm", variant="primary", min_width=0, elem_id="editor-save")
+                        finish_img_btn = gr.Button("Finish & Next ▶", size="sm", min_width=0, elem_id="editor-next")
 
-                with gr.Row():
-                    with gr.Column(scale=3):
+                with gr.Row(elem_id="editor-workspace"):
+                    with gr.Column(scale=3, min_width=0, elem_id="editor-canvas"):
                         refine_image = gr.Image(
-                            label="Left click: click mode, right click: the other",
+                            label="Mask editor", show_label=False,
                             type="pil",
                             interactive=False,
                             elem_id="refine_image",
@@ -1166,38 +1174,35 @@ with gr.Blocks(title=APP_NAME) as demo:
                         number_click = gr.Textbox(elem_id="editor-number-click", container=False, show_label=False)
                         # The answer to a confirmation popup, filled in by the button's js (hidden)
                         confirmed = gr.Textbox(elem_id="editor-confirmed", container=False, show_label=False)
+                        gr.HTML("""
+                            <div class="canvas-tools" aria-label="Canvas controls">
+                              <button type="button" data-view="prev" aria-label="Previous mask" title="Previous mask (←)">←</button>
+                              <button type="button" data-view="next" aria-label="Next mask" title="Next mask (→)">→</button>
+                              <button type="button" data-view="fit" title="Show the entire photo">Fit</button>
+                              <button type="button" data-view="ids" title="Show or hide mask numbers" aria-pressed="true">IDs</button>
+                              <span id="active-mask" role="status">Choose a mask</span>
+                            </div>""", elem_id="canvas-toolbar")
+                        native_editor_review = gr.Markdown(elem_id="native-review")
                         # Class counts and area ranking, folded away until wanted
                         with gr.Accordion("Stats: masks per class, area ranking", open=False, elem_id="stats-accordion"):
                             stats = gr.HTML(elem_id="mask-stats")
 
-                    with gr.Column(scale=1, elem_id="editor-side"):
+                    with gr.Column(scale=1, min_width=0, elem_id="editor-side"):
                         with gr.Row(elem_id="click-mode-row", equal_height=True):
-                            click_mode = gr.Radio(([] if ARGS.offline_editor else [("+ Include SAM", "Include (Green)"), ("− Exclude SAM", "Exclude (Red)")]) + [("Brush +", "Brush Include"), ("Brush −", "Brush Exclude")], value="Brush Include" if ARGS.offline_editor else "Include (Green)", show_label=False, container=False, interactive=True, elem_id="click-mode", elem_classes="horizontal-radio", scale=1)
+                            click_mode = gr.Radio(([] if ARGS.offline_editor else [("+ Include SAM", "Include (Green)"), ("− Exclude SAM", "Exclude (Red)")]) + [("Brush +", "Brush Include"), ("Brush −", "Brush Exclude")], value="Brush Include" if ARGS.offline_editor or controller.store.import_review else "Include (Green)", show_label=False, container=False, interactive=True, elem_id="click-mode", elem_classes="horizontal-radio", scale=1)
                             undo_btn = gr.Button("↶ Undo", variant="secondary", size="sm", scale=0, min_width=0,
                                                  elem_id="editor-undo-btn", elem_classes="undo-click-btn")
 
                         with gr.Group(elem_id="mask-panel"):
-                            gr.Markdown("Mask Selection", elem_classes="panel-title")
-                            with gr.Row():
-                                select_all_btn = gr.Button("Select All", size="sm", variant="secondary", min_width=0)
-                                deselect_all_btn = gr.Button("Deselect All", size="sm", variant="secondary", min_width=0)
-                            with gr.Row():
-                                delete_btn = gr.Button("🗑 Delete Selected", size="sm", variant="stop", min_width=0, elem_id="delete-selected-btn")
-                                revert_btn = gr.Button("↩ Revert Selected", size="sm", variant="secondary", min_width=0)
-                            # The selected masks are SAM3 exemplars: find more of the same on this image
-                            with gr.Row(equal_height=True):
-                                find_similar_btn = gr.Button("🔍 Find Similar", size="sm", variant="secondary",
-                                                             min_width=0, elem_id="find-similar-btn")
-                                find_similar_neg = gr.Checkbox(label="Deleted = not this", value=True,
-                                                               container=False, min_width=0,
-                                                               elem_id="find-similar-neg")
-                            # Nano Banana 3, for masks that clicks can't fix: one paid call per selected
-                            # mask, or one for all of them
-                            with gr.Row():
-                                recut_btn = gr.Button("🍌 Re-cut each (paid)", size="sm", variant="secondary",
-                                                      min_width=0, elem_id="recut-btn",visible=not ARGS.offline_editor)
-                                split_btn = gr.Button("🍌 Split into objects (paid)", size="sm", variant="secondary",
-                                                      min_width=0, elem_id="split-btn",visible=not ARGS.offline_editor)
+                            gr.HTML("""
+                                <div class="mask-heading"><strong>Masks</strong>
+                                  <span id="selection-count" role="status"></span>
+                                </div>
+                                <input id="mask-search" type="search" autocomplete="off" aria-label="Filter masks"
+                                       placeholder="Find an ID or class, e.g. 1-2">
+                                <div class="mask-hint">Click a name to focus. Tick boxes to combine.</div>
+                                <div id="mask-not-found" hidden>No matching masks. Clear the filter to see all.</div>
+                                """, elem_id="mask-tools")
                             mask_list = gr.CheckboxGroup(
                                 choices=[],
                                 value=[],
@@ -1206,7 +1211,16 @@ with gr.Blocks(title=APP_NAME) as demo:
                                 container=False,
                                 elem_id="mask-list"
                             )
-                            gr.Markdown("Select by", elem_classes="panel-title")
+                            with gr.Row(elem_classes="selection-actions"):
+                                select_all_btn = gr.Button("Select All", size="sm", min_width=0)
+                                deselect_all_btn = gr.Button("Deselect All", size="sm", min_width=0)
+                            with gr.Row(elem_classes="selection-actions"):
+                                revert_btn = gr.Button("Revert Selected", size="sm", min_width=0)
+                                delete_btn = gr.Button("Delete Selected", size="sm", variant="stop", min_width=0,
+                                                       elem_id="delete-selected-btn")
+
+                        with gr.Accordion("Select by class · Cleanup", open=False, elem_id="selection-options"):
+                            gr.Markdown("Select by class", elem_classes="panel-title")
                             # Ticking a class adds its masks to the selection, unticking removes them
                             class_select = gr.CheckboxGroup(choices=[], value=[], interactive=True, show_label=False,
                                                             container=False, elem_id="class-select")
@@ -1226,6 +1240,14 @@ with gr.Blocks(title=APP_NAME) as demo:
                                                          scale=3, min_width=0, elem_id="small-bits-slider")
                                 remove_small_btn = gr.Button("Remove", size="sm", variant="secondary",
                                                              scale=1, min_width=0, elem_id="remove-small-btn")
+
+                        with gr.Accordion("Model tools", open=False, visible=not ARGS.offline_editor):
+                            with gr.Row(equal_height=True):
+                                find_similar_btn = gr.Button("Find Similar", size="sm", min_width=0, elem_id="find-similar-btn")
+                                find_similar_neg = gr.Checkbox(label="Deleted = not this", value=True,
+                                                               container=False, min_width=0, elem_id="find-similar-neg")
+                            recut_btn = gr.Button("Re-cut each (paid)", size="sm", min_width=0, elem_id="recut-btn")
+                            split_btn = gr.Button("Split into objects (paid)", size="sm", min_width=0, elem_id="split-btn")
 
                         with gr.Group(elem_id="history-panel"):
                             gr.Markdown("History", elem_classes="panel-title")
@@ -1252,30 +1274,34 @@ with gr.Blocks(title=APP_NAME) as demo:
                                 key_delete_btn = gr.Button("Delete saved key", size="sm", min_width=0)
 
             # --- SCREEN 4: EXPORT ---
-            with gr.TabItem("Labels", id=5) as labels_screen:
+            with gr.TabItem("Labels", id=5, elem_id="labels-screen") as labels_screen:
                 with gr.Row(elem_id="labels-header"):
                     gr.Markdown("### Fix labels")
                     labels_prev_btn = gr.Button("◀", size="sm", variant="secondary", min_width=0)
-                    labels_counter = gr.Markdown("Image 0/0")
+                    labels_counter = gr.Markdown("Image 0/0", elem_id="labels-counter")
                     labels_next_btn = gr.Button("▶", size="sm", variant="secondary", min_width=0)
                     with gr.Row(elem_id="labels-header-actions"):
                         labels_undo_btn = gr.Button("↶ Undo", size="sm", variant="secondary", scale=0, min_width=0,
                                                     elem_id="labels-undo-btn", elem_classes="undo-click-btn")
-                        labels_generate_more_btn = gr.Button("Generate More", size="sm", variant="secondary", scale=0, min_width=0)
+                        labels_generate_more_btn = gr.Button("Generate More", visible=not ARGS.offline_editor, size="sm", variant="secondary", scale=0, min_width=0)
+                        labels_low_memory = gr.Checkbox(label="Low memory", value=False, visible=SAM3_MODE_CONTROLS, scale=0, min_width=105)
+                        labels_tiled = gr.Checkbox(label="Tiled inference", value=False, visible=SAM3_MODE_CONTROLS, scale=0, min_width=105)
                         labels_refine_btn = gr.Button("✨ Refine Masks", size="sm", variant="secondary", scale=0, min_width=0,
-                                                      elem_id="labels-refine-masks-btn")
-                        labels_finish_save_btn = gr.Button("Finish (Save)", size="sm", variant="secondary", scale=0, min_width=0)
+                                                      elem_id="labels-refine-masks-btn", visible=not ARGS.offline_editor)
+                        labels_finish_save_btn = gr.Button("Save", size="sm", variant="primary", scale=0, min_width=0)
                         labels_finish_img_btn = gr.Button("Finish & Next ▶", size="sm", variant="primary", scale=0, min_width=0)
-                with gr.Row():
-                    with gr.Column(scale=3):
+                with gr.Row(elem_id="labels-workspace"):
+                    with gr.Column(scale=3, min_width=0):
                         label_image = gr.Image(
-                            label="Click: select, Ctrl+click: add, Shift+click: merge into selected, right click: paint, ← →: step",
+                            label="Labels", show_label=False,
                             type="pil",
                             interactive=False,
                             elem_id="label_image",
                             elem_classes="zoom-image",
                             format="jpeg"
                         )
+                        gr.Markdown("Click to select · Ctrl+click to add · Shift+click to merge · Right-click to paint · ← → to step",
+                                    elem_classes="canvas-hint")
                         # Mask map for hover and clicks, and the page script's messages (hidden)
                         labels_hover = gr.HTML(elem_id="labels-hover-data")
                         labels_select = gr.Textbox(elem_id="labels-select", container=False, show_label=False)
@@ -1283,7 +1309,7 @@ with gr.Blocks(title=APP_NAME) as demo:
                         labels_paint = gr.Textbox(elem_id="labels-paint", container=False, show_label=False)
                         labels_class = gr.Textbox(elem_id="labels-class", container=False, show_label=False)
                         labels_merge = gr.Textbox(elem_id="labels-merge", container=False, show_label=False)
-                    with gr.Column(scale=1, elem_id="labels-side"):
+                    with gr.Column(scale=1, min_width=0, elem_id="labels-side"):
                         with gr.Group():
                             gr.Markdown("Set label (keys 1–9)", elem_classes="panel-title")
                             labels_palette = gr.HTML(elem_id="labels-palette")
@@ -1315,11 +1341,11 @@ with gr.Blocks(title=APP_NAME) as demo:
                                                                   scale=0, min_width=0, elem_id="labels-undo-merge-btn")
                             labels_merge_history = gr.HTML(elem_id="merge-history")
 
-            with gr.TabItem("parts-level mode", id=6):
+            with gr.TabItem("parts-level mode", id=6, elem_id="parts-screen"):
                 from src.sam3_annotation_tool.parts_level import panel
                 panel(gr, allow_paid=not ARGS.offline_editor)
 
-            with gr.TabItem("Export", id=4) as export_screen:              
+            with gr.TabItem("Export", id=4, elem_id="export-screen") as export_screen:
                 gr.Markdown("### Export data")
                 with gr.Row():
                     with gr.Column():
@@ -1371,13 +1397,11 @@ with gr.Blocks(title=APP_NAME) as demo:
 
     def native_review():
         summary=controller.store.import_review
-        if not summary:return ""
+        if not summary: return ""
         pending=len(summary.get("pending_candidate_ids",[]))
         missing=len(summary.get("empty_part_ids",[]))
-        return (f"Parts: {summary.get('parent_count',0)} parents · {summary.get('part_count',0)} editable parts. "
-                f"{summary.get('flagged_parents',0)} parents flagged, {pending} candidates held out, "
-                f"{missing} empty parts not imported. Select one row and use Brush ± (5px). "
-                "Save via Setup → Save / Load.")
+        return (f"**{summary.get('parent_count', 0)} instances · {summary.get('part_count', 0)} parts**"
+                f" · {summary.get('flagged_parents', 0)} flagged · {pending} unassigned · {missing} empty")
 
     def on_import_native(original,archive,confirmed):
         if not original or not archive or not confirmed:
@@ -1387,15 +1411,21 @@ with gr.Blocks(title=APP_NAME) as demo:
             summary=import_project(controller,original,archive)
         except Exception as exc:
             raise gr.Error(f"Import failed: {exc}") from None
-        return (gr.update(selected=3),summary,native_review(),controller.current_image,
-                *editor.view([]))
+        return (gr.update(selected=3), summary, native_review(), controller.current_image,
+                *editor.view([]), False, "Brush Include", "", controller.current_image,
+                [], [], None, editor.image_counter(), None, [], [], "New project. Use Save to choose a name.")
 
     native_import.click(on_import_native,[native_photo,native_zip,native_confirm],
-        [tabs,native_report,native_editor_review,st_clean_input_image,*editor_outputs],
+        [tabs, native_report, native_editor_review, st_clean_input_image, *editor_outputs, native_confirm,
+         click_mode, project_name_input, img_input, st_boxes, st_labels, st_pending_point, nav_status,
+         st_crop_box, crop_list_display, st_points, project_status],
         api_name="import_native_parts")
-    editor_screen.select(native_review,outputs=native_editor_review,show_progress="hidden")
+    for upload in (native_photo, native_zip):
+        upload.change(lambda: False, outputs=native_confirm, show_progress="hidden")
+    editor_screen.select(native_review, outputs=native_editor_review, show_progress="hidden")
     if ARGS.open_project:
-        demo.load(lambda: (native_review(),*editor.view([])),outputs=[native_editor_review,*editor_outputs])
+        demo.load(lambda: (native_review(), *editor.view([]), controller.current_image, editor.image_counter()),
+                  outputs=[native_editor_review, *editor_outputs, st_clean_input_image, nav_status])
 
     # --- Event Wiring ---
     
@@ -1737,6 +1767,14 @@ with gr.Blocks(title=APP_NAME) as demo:
     
     # 4. Run Inference (Button + Enter)
     run_inference_fn = run_inference_step1
+    if SAM3_MODE_CONTROLS:
+        # .input fires for a user action only, never for mirrored server updates.
+        for group in ((input_low_memory, editor_low_memory, labels_low_memory),
+                      (input_tiled, editor_tiled, labels_tiled)):
+            for source in group:
+                source.input(lambda checked: (checked, checked), inputs=source,
+                             outputs=[other for other in group if other is not source],
+                             queue=False, show_progress="hidden")
     
     def start_inference(img, prompt, boxes, preset, points, once=False):
         if once: preset = ""  # The text prompt replaces the preset on this image
@@ -1854,7 +1892,7 @@ with gr.Blocks(title=APP_NAME) as demo:
     # Ask first: the js passes the popup's answer as the second input ("yes" / "no")
     delete_btn.click(fn=editor.on_delete, inputs=[mask_list, confirmed], outputs=editor_outputs, show_progress="hidden",
                      js="(sel, _) => [sel, (!sel || !sel.length || confirm(`Delete ${sel.length} selected mask(s)?\\nThey go to the Deleted list.`)) ? 'yes' : 'no']")
-    refine_masks_btn.click(fn=editor.on_refine_masks, inputs=[mask_list], outputs=editor_outputs)
+    refine_masks_btn.click(fn=refine_editor_with_modes, inputs=[mask_list, editor_low_memory], outputs=editor_outputs)
     recut_btn.click(fn=editor.on_recut, inputs=[mask_list, confirmed], outputs=editor_outputs,
                     js="(sel, _) => [sel, (!sel || !sel.length || confirm(`Re-cut ${sel.length} selected mask(s) with Nano Banana 3?\\n"
                        "This makes ${sel.length} paid API call(s) and sends the part of the photo around each mask to Google.`)) ? 'yes' : 'no']")
@@ -2003,6 +2041,8 @@ with gr.Blocks(title=APP_NAME) as demo:
 
     def finish_confirm_js(hover_id):
         """js for a Finish button: "no" when Refine Masks is due and the user cancels the popup."""
+        if ARGS.offline_editor:
+            return "(_) => 'yes'"
         return ("(_) => { const d = document.querySelector('" + hover_id + " .hover-data'); "
                 "return (d && d.dataset.map && d.dataset.refined === '0' && "
                 "!confirm('Refine Masks has not been applied to this image.\\nFinish anyway?')) ? 'no' : 'yes'; }")
@@ -2057,10 +2097,11 @@ with gr.Blocks(title=APP_NAME) as demo:
         )
 
     # Run inference, then show the results in the editor
-    def run_inference_once_aware(clean_image, text_prompt, boxes, labels, class_name, crop_box, preset, points, once):
+    def run_inference_once_aware(clean_image, text_prompt, boxes, labels, class_name, crop_box, preset, points, once, low_memory, tiled):
         # "Only this time": run the text prompt, the preset stays selected for the next images
-        return run_inference_fn(clean_image, text_prompt, boxes, labels, class_name, crop_box,
-                                "" if once else preset, points)
+        return run_with_modes(run_inference_fn,
+                              (clean_image, text_prompt, boxes, labels, class_name, crop_box,
+                               "" if once else preset, points), low_memory, tiled)
 
     run_btn.click(
         fn=start_inference,
@@ -2068,7 +2109,7 @@ with gr.Blocks(title=APP_NAME) as demo:
         outputs=[run_btn]
     ).then(
         fn=run_inference_once_aware,
-        inputs=[st_clean_input_image, txt_prompt, st_boxes, st_labels, txt_class_name, st_crop_box, preset_dropdown, st_points, once_cb],
+        inputs=[st_clean_input_image, txt_prompt, st_boxes, st_labels, txt_class_name, st_crop_box, preset_dropdown, st_points, once_cb, input_low_memory, input_tiled],
         outputs=[tabs, txt_prompt, txt_class_name]
     ).then(
         fn=editor.after_inference,
@@ -2125,7 +2166,7 @@ with gr.Blocks(title=APP_NAME) as demo:
     labels_class.change(fn=labeler.on_select_class, inputs=[labels_class], outputs=labels_outputs, show_progress="hidden")
     labels_merge.change(fn=labeler.on_merge_click, inputs=[labels_merge, labels_mask_list], outputs=labels_outputs, show_progress="hidden")
     # Refine Masks runs SAM per mask: keep the progress bar
-    labels_refine_btn.click(fn=labeler.on_refine_masks, inputs=[labels_mask_list], outputs=labels_outputs)
+    labels_refine_btn.click(fn=refine_labels_with_modes, inputs=[labels_mask_list, labels_low_memory], outputs=labels_outputs)
     labels_undo_btn.click(fn=labeler.on_undo, inputs=[labels_mask_list], outputs=labels_outputs, show_progress="hidden")
     labels_undo_merge_btn.click(fn=labeler.on_undo_merge, inputs=[labels_mask_list], outputs=labels_outputs,
                                 show_progress="hidden")
@@ -2158,6 +2199,7 @@ with gr.Blocks(title=APP_NAME) as demo:
 
     # Load JS. Gradio 6.0.2 leaves the browser tab without the title, so set it here too
     demo.load(None, None, None, js=custom_js)
+    demo.load(None, None, None, js=workspace_js)
     demo.load(None, None, None, js=f"() => {{ document.title = {json.dumps(APP_NAME)}; }}")
 
 if __name__ == "__main__":

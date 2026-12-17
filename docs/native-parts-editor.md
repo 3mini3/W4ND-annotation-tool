@@ -1,7 +1,7 @@
 # Nano Banana parts in the ordinary W4ND Editor
 
-Use **Import editable parts**, point to the original file and the existing
-parts-level ZIP, confirm the new project, and open **Editor**. No model is
+Open **Setup -> Nanobanana Import**, choose the original image and
+existing parts-level ZIP, and select **Import and open Editor**. No model is
 called. Whole-instance rows (e.g. `1 Strawberry`) and nested rows
 `1-1 Fruit`, `1-2 Calyx` are independently selectable and retain the original
 integer parent/part metadata separately from the class and mask UUID.
